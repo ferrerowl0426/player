@@ -135,6 +135,18 @@ export async function ensureAppSchema() {
   await pool.query('CREATE INDEX IF NOT EXISTS idx_users_status ON users (status)');
 
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS user_admin_notes (
+      user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      content TEXT NOT NULL DEFAULT '' CONSTRAINT user_admin_notes_content_length_check CHECK (char_length(content) <= 800),
+      updated_by_admin_id INTEGER REFERENCES admins(id) ON DELETE SET NULL,
+      updated_by_username TEXT NOT NULL DEFAULT '',
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      revision INTEGER NOT NULL DEFAULT 0
+    )
+  `);
+  await pool.query('CREATE INDEX IF NOT EXISTS idx_user_admin_notes_updated_at ON user_admin_notes (updated_at DESC)');
+
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS teacher_classes (
       teacher_id INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
       class_id INTEGER NOT NULL REFERENCES teaching_classes(id) ON DELETE CASCADE,

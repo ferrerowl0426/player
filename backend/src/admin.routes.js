@@ -240,6 +240,22 @@ async function findUserById(userId) {
   return result.rows[0] || null;
 }
 
+async function findUserAdminNote(userId) {
+  const result = await pool.query(
+    `SELECT user_id, content, updated_by_username, updated_at, revision
+     FROM user_admin_notes
+     WHERE user_id = $1`,
+    [userId]
+  );
+  return result.rows[0] || {
+    user_id: userId,
+    content: '',
+    updated_by_username: '',
+    updated_at: null,
+    revision: 0
+  };
+}
+
 async function ensureVideosExist(videoIds) {
   if (videoIds.length === 0) {
     return true;
@@ -1302,6 +1318,68 @@ adminRouter.get('/users/:userId/assignments/latest', requireAdmin, async (req, r
   } catch (error) { next(error); }
 });
 
+// GET /api/admin/users/:userId/note
+adminRouter.get('/users/:userId/note', requireAdmin, async (req, res, next) => {
+  try {
+    const userId = normalizeId(req.params.userId);
+    if (!userId) return sendValidationError(res, '学员 id 无效');
+    if (!(await ensureAdminCanManageUser(req, userId))) {
+      return res.status(403).json({ message: '无权查看该学员备注' });
+    }
+    if (!(await findUserById(userId))) {
+      return res.status(404).json({ message: '学员不存在' });
+    }
+    const note = await findUserAdminNote(userId);
+    res.set('Cache-Control', 'no-store');
+    return res.json({ data: note });
+  } catch (error) {
+    return next(error);
+  }
+});
+
+// PUT /api/admin/users/:userId/note
+adminRouter.put('/users/:userId/note', requireAdmin, async (req, res, next) => {
+  try {
+    const userId = normalizeId(req.params.userId);
+    if (!userId) return sendValidationError(res, '学员 id 无效');
+    if (typeof req.body?.content !== 'string') return sendValidationError(res, '备注内容必须为文本');
+    const content = req.body.content.replace(/\r\n?/g, '\n');
+    if (Array.from(content).length > 800) return sendValidationError(res, '备注最多800字');
+    if (!(await ensureAdminCanManageUser(req, userId))) {
+      return res.status(403).json({ message: '无权修改该学员备注' });
+    }
+    if (!(await findUserById(userId))) {
+      return res.status(404).json({ message: '学员不存在' });
+    }
+    const expectedRevision = req.body.revision === undefined || req.body.revision === null
+      ? null
+      : Number(req.body.revision);
+    if (expectedRevision !== null && (!Number.isInteger(expectedRevision) || expectedRevision < 0)) {
+      return sendValidationError(res, '备注版本无效');
+    }
+    const result = await pool.query(
+      `INSERT INTO user_admin_notes (user_id, content, updated_by_admin_id, updated_by_username, updated_at, revision)
+       VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, 1)
+       ON CONFLICT (user_id) DO UPDATE SET
+         content = EXCLUDED.content,
+         updated_by_admin_id = EXCLUDED.updated_by_admin_id,
+         updated_by_username = EXCLUDED.updated_by_username,
+         updated_at = CURRENT_TIMESTAMP,
+         revision = user_admin_notes.revision + 1
+       WHERE $5::int IS NULL OR user_admin_notes.revision = $5
+       RETURNING user_id, content, updated_by_username, updated_at, revision`,
+      [userId, content, req.admin.adminId, req.admin.nickname || req.admin.username, expectedRevision]
+    );
+    if (result.rowCount === 0) {
+      return res.status(409).json({ message: '备注已被其他老师修改，请重新载入后再编辑' });
+    }
+    res.set('Cache-Control', 'no-store');
+    return res.json({ data: result.rows[0] });
+  } catch (error) {
+    return next(error);
+  }
+});
+
 // GET /api/admin/users/:userId/assignments
 adminRouter.get('/users/:userId/assignments', requireAdmin, async (req, res, next) => {
   try {
@@ -1324,6 +1402,7 @@ adminRouter.get('/users/:userId/assignments', requireAdmin, async (req, res, nex
       return;
     }
 
+    const note = await findUserAdminNote(userId);
     const operationsResult = await pool.query(
       `WITH user_operations AS (
          SELECT
@@ -1408,6 +1487,7 @@ adminRouter.get('/users/:userId/assignments', requireAdmin, async (req, res, nex
     res.json({
       data: {
         user,
+        note,
         operations: operationsResult.rows,
         activeVideos: activeVideosResult.rows
       }

@@ -17,7 +17,8 @@ import {
   fetchTrackLibrary,
   fetchUserAssignments,
   updateManagedUserMark,
-  clearManagedUserMarks
+  clearManagedUserMarks,
+  updateManagedUserNote
 } from '../../../lib/api.js';
 import {
   buildSelectionFromLatest,
@@ -92,6 +93,9 @@ export default function AdminUsersPage() {
   const [practiceRequirement, setPracticeRequirement] = useState('');
   const [submitRequirement, setSubmitRequirement] = useState('');
   const [historyKeyword, setHistoryKeyword] = useState('');
+  const [studentNote, setStudentNote] = useState({ content: '', updated_by_username: '', updated_at: null, revision: 0 });
+  const [noteDraft, setNoteDraft] = useState('');
+  const [noteBusy, setNoteBusy] = useState(false);
   const [modal, setModal] = useState(null);
   const [selectedObjects, setSelectedObjects] = useState([]);
   const [pushKeyword, setPushKeyword] = useState('');
@@ -164,6 +168,8 @@ export default function AdminUsersPage() {
     // 每次加载都递增版本，切学员后旧请求版本落后，不得回写学员/历史/要求状态。
     if (version !== assignmentsRequestRef.current.version) return;
     setSelectedUser(result.data.user);
+    setStudentNote(result.data.note || { content: '', updated_by_username: '', updated_at: null, revision: 0 });
+    setNoteDraft(result.data.note?.content || '');
     setOperations(result.data.operations || []);
     setPracticeRequirement('');
     setSubmitRequirement('');
@@ -428,6 +434,31 @@ export default function AdminUsersPage() {
   }
 
 
+  async function saveStudentNote() {
+    if (!selectedUserId || noteBusy || !selectedUser) return false;
+    const userId = selectedUserId;
+    const content = noteDraft.replace(/\r\n?/g, '\n');
+    if (Array.from(content).length > 800) {
+      setStatus('学员备注最多800字');
+      return;
+    }
+    setNoteBusy(true);
+    try {
+      const result = await updateManagedUserNote({ userId, content, revision: studentNote.revision });
+      if (selectedUserIdRef.current !== userId) return;
+      const note = result.data || {};
+      setStudentNote(note);
+      setNoteDraft(note.content || '');
+      setStatus('学员备注已保存');
+      return true;
+    } catch (error) {
+      if (selectedUserIdRef.current === userId) setStatus(error.message);
+      return false;
+    } finally {
+      setNoteBusy(false);
+    }
+  }
+
   async function handleToggleMark(user) {
     if (!isSuperAdmin || !user?.is_active) return;
     try {
@@ -531,15 +562,17 @@ export default function AdminUsersPage() {
                 <h2>历史作业</h2>
                 <span className="meta num">{operations.length ? `${filteredOperations.length}/${operations.length} 次记录` : '—'}</span>
                 <button type="button" className="hist-top" onClick={() => historyListRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}>回到顶部</button>
+                <button type="button" className="hist-top" onClick={() => { if (selectedUser) { setNoteDraft(studentNote.content || ''); setModal({ type: 'editNote' }); } }} disabled={!selectedUser || noteBusy}>修改备注</button>
               </div>
               {selectedUser ? (
-                <div className="stu-head">
-                  <div className="ava">{initial(selectedUser.nickname || selectedUser.username)}</div>
-                  <div><div className="nm">{selectedUser.nickname || selectedUser.username}</div><div className="sub num">账号 {selectedUser.username} · 创建于 {formatDate(selectedUser.created_at)}</div></div>
-                  {!selectedUser.is_active ? <span className="tag-dis">已停用</span> : null}
-                  {isSuperAdmin && selectedUser.is_active ? <button type="button" className={`mk-tag${selectedUser.is_marked ? ' on' : ''}`} onClick={() => handleToggleMark(selectedUser)}>{selectedUser.is_marked ? '取消标记' : '标记学生'}</button> : null}
-                  <span className="zone-ops" />
-                </div>
+                <section className="student-note" aria-label="学员备注">
+                  <div className="student-note-head">
+                    <strong>学员备注</strong>
+                    <span className="student-note-meta">{studentNote.updated_by_username || '尚未修改'}{studentNote.updated_at ? ` · ${formatDate(studentNote.updated_at)} 修改` : ''}</span>
+                    <span className="student-note-count">{Array.from(noteDraft).length} / 800</span>
+                  </div>
+                  <div className="student-note-content">{studentNote.content || '暂无学员备注'}</div>
+                </section>
               ) : null}
               <label className="hist-search" aria-label="搜索历史作业">
                 <SearchIcon />
@@ -640,6 +673,15 @@ export default function AdminUsersPage() {
                   <p>删除后仅保留记录和删除原因，不会物理清除数据。</p>
                   <label>删除原因<textarea autoFocus value={modal.reason || ''} onChange={(event) => setModal({ ...modal, reason: event.target.value })} placeholder="如：手滑布置错了" maxLength={200} /></label>
                   <div className="manage-modal-ops"><button type="button" className="mbtn" onClick={() => setModal(null)}>取消</button><button type="button" className="mbtn danger" onClick={() => handleDeleteOperation(modal.operation.operation_id, modal.reason)}>确认删除</button></div>
+                </>
+              ) : null}
+              {modal.type === 'editNote' ? (
+                <>
+                  <h3>修改学员备注</h3>
+                  <p>仅教师及教导主任可见，不会进入学生端作业或小程序。</p>
+                  <textarea className="note-modal-input" autoFocus maxLength={800} value={noteDraft} onChange={(event) => setNoteDraft(event.target.value)} />
+                  <div className="note-modal-count">{Array.from(noteDraft).length} / 800</div>
+                  <div className="manage-modal-ops"><button type="button" className="mbtn" onClick={() => setModal(null)}>取消</button><button type="button" className="mbtn mark" disabled={noteBusy || noteDraft === studentNote.content} onClick={async () => { const saved = await saveStudentNote(); if (saved) setModal(null); }}>保存备注</button></div>
                 </>
               ) : null}
               {modal.type === 'clearMarks' ? (

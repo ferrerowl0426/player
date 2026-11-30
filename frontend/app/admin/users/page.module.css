@@ -12,6 +12,7 @@
 .studentManage:global(.student-manage) :global(.zone-head .meta){ min-width: 0; font-size: 10.5px; color: var(--ink-3); letter-spacing: 1px; white-space: nowrap; }
 .studentManage:global(.student-manage) :global(.history-head .meta){ width: auto; }
 .studentManage:global(.student-manage) :global(.hist-top){ margin-left: auto; flex: none; border: 1px solid var(--hair-2); border-radius: 4px; background: var(--white); color: var(--coffee); font-size: 10px; letter-spacing: 1px; padding: 3px 9px; cursor: pointer; transition: all .2s; }
+.studentManage:global(.student-manage) :global(.history-head .hist-top + .hist-top){ margin-left: 0; }
 .studentManage:global(.student-manage) :global(.hist-top:hover){ border-color: var(--orange); color: var(--orange); }
 .studentManage:global(.student-manage) :global(.zone-ops){ margin-left: auto; display: flex; gap: 8px; align-items: center; }
 .studentManage:global(.student-manage) :global(.zone-head::after){ content: ""; position: absolute; left: 16px; bottom: -1px; width: 64px; height: 3px; border-radius: 1.5px; background: var(--orange); display: block; }
@@ -70,6 +71,16 @@
 .studentManage:global(.student-manage) :global(.stu-item .cls){ display: block; font-size: 10px; color: var(--ink-3); letter-spacing: .5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .studentManage:global(.student-manage) :global(.stu-item .st), .studentManage:global(.student-manage) :global(.tag-dis){ font-size: 9.5px; letter-spacing: 1.5px; color: #b4452e; border: 1px solid rgba(180,69,46,.45); border-radius: 3px; padding: 1px 8px; background: rgba(180,69,46,.05); }
 .studentManage:global(.student-manage) :global(.stu-empty), .studentManage:global(.student-manage) :global(.rec-empty){ padding: 40px 10px; text-align: center; font-size: 11.5px; color: var(--ink-3); letter-spacing: .5px; }
+.studentManage:global(.student-manage) :global(.student-note){ flex: none; margin: 10px 16px 0; height: 178px; min-height: 0; padding: 0 0 10px; display: flex; flex-direction: column; border-bottom: 1px dashed var(--hair-2); }
+.studentManage:global(.student-manage) :global(.student-note-head){ height: 32px; flex: none; display: flex; align-items: center; gap: 8px; min-width: 0; }
+.studentManage:global(.student-manage) :global(.student-note-head strong){ font-size: 13px; color: var(--coffee); white-space: nowrap; }
+.studentManage:global(.student-manage) :global(.student-note-meta){ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; color: var(--ink-3); }
+.studentManage:global(.student-manage) :global(.student-note-count){ margin-left: auto; flex: none; font-size: 10px; color: var(--ink-3); }
+.studentManage:global(.student-manage) :global(.student-note-input){ flex: 1 1 auto; min-height: 0; width: 100%; resize: none; padding: 8px 12px; border: 1px solid var(--hair-2); border-radius: 5px; background: var(--white); color: var(--ink); outline: none; font-size: 13px; line-height: 1.7; }
+.studentManage:global(.student-manage) :global(.student-note-input:focus){ border-color: var(--coffee); }
+.studentManage:global(.student-manage) :global(.student-note-content){ flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 8px 12px; border: 1px solid var(--hair-2); border-radius: 5px; background: var(--white); color: var(--ink); font-size: 13px; line-height: 1.7; white-space: pre-wrap; }
+.studentManage:global(.student-manage) :global(.note-modal-input){ width: 100%; height: 220px; resize: none; padding: 10px 12px; border: 1px solid var(--hair-2); border-radius: 5px; background: var(--white); color: var(--ink); outline: none; font-size: 13px; line-height: 1.7; }
+.studentManage:global(.student-manage) :global(.note-modal-count){ text-align: right; margin-top: 4px; font-size: 10px; color: var(--ink-3); }
 .studentManage:global(.student-manage) :global(.stu-head){ flex: none; display: flex; align-items: center; gap: 12px; padding: 9px 16px; border-bottom: 1px dashed var(--hair-2); flex-wrap: nowrap; min-width: 0; }
 .studentManage:global(.student-manage) :global(.stu-head .ava){ width: 38px; height: 38px; font-size: 14px; }
 .studentManage:global(.student-manage) :global(.stu-head .nm){ font-size: 15px; font-weight: 700; letter-spacing: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

@@ -766,6 +766,16 @@ export async function clearManagedUserMarks() {
   return parseJsonResponse(response, '清除学员标记失败');
 }
 
+export async function updateManagedUserNote({ userId, content, revision }) {
+  const response = await fetch(`${getApiBaseUrl()}/admin/users/${encodeURIComponent(userId)}/note`, {
+    method: 'PUT',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content, revision })
+  });
+  return parseJsonResponse(response, '保存学员备注失败');
+}
+
 // 教导主任删除学员。
 export async function deleteManagedUser(id) {
   const response = await fetch(`${getApiBaseUrl()}/admin/users/${id}`, {

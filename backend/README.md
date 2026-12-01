@@ -56,6 +56,8 @@ services:
 |---|---|
 | `scripts/migrate-content-visibility.js --apply` | 八表 visibility，含两合集；回填约束/索引并重算课程、合集派生状态；保留分 P、附件已有 private |
 | `scripts/migrate-auth-version.js --apply` | 给 admins/users 加 auth_version，不重置存量密码、不注入初始业务数据 |
+| `scripts/migrate-user-admin-notes.js --apply` | 新增 `user_admin_notes`（`updated_at TIMESTAMPTZ`）；旧无时区列按执行会话历史时区解释，不硬编码 Asia/Shanghai；不注入测试备注 |
+| `scripts/migrate-assignment-teacher-snapshot.js --apply` | 给 `user_assignments` 加历史老师昵称快照列 `assigned_by_nickname_snapshot`；历史昵称只在迁移时回填一次，改名不回溯 |
 
 批准后从新版镜像执行一次性任务，不依赖旧容器内可能过时的脚本：
 
@@ -63,6 +65,8 @@ services:
 cd /root/player
 docker compose -p video_player -f docker-compose.yml -f docker-compose.local.yml -f docker-compose.production.yml run --rm --no-deps backend node scripts/migrate-content-visibility.js --apply
 docker compose -p video_player -f docker-compose.yml -f docker-compose.local.yml -f docker-compose.production.yml run --rm --no-deps backend node scripts/migrate-auth-version.js --apply
+docker compose -p video_player -f docker-compose.yml -f docker-compose.local.yml -f docker-compose.production.yml run --rm --no-deps backend node scripts/migrate-user-admin-notes.js --apply
+docker compose -p video_player -f docker-compose.yml -f docker-compose.local.yml -f docker-compose.production.yml run --rm --no-deps backend node scripts/migrate-assignment-teacher-snapshot.js --apply
 ```
 
 上面使用 compose 当前配置的数据库，**不是副本演练命令**；演练时必须明确改为隔离库。脚本幂等不代表每次普通更新都必须运行，按版本和 schema 判断。禁止运行 reset/seed、导入本地 dump 来升级正式库。
@@ -127,4 +131,12 @@ Node 22 模块 mock 测试需实验参数，在 backend 目录执行：
 node --experimental-test-module-mocks --test src/*.test.js
 ```
 
-集成脚本运行前先审阅目标连接，必须使用隔离数据库；不要为了测试连接生产。Web/小程序人工交互由用户验收，小程序前端需单独上传发布。历史结果：改密 HTTP 集成 34 项、小程序相关测试 51 项通过，均不是本次文档更新重新执行的结果。
+集成脚本运行前先审阅目标连接，必须使用隔离数据库；不要为了测试连接生产。Web/小程序人工交互由用户验收，小程序前端需单独上传发布。历史结果：改密 HTTP 集成 34 项、小程序相关测试 51 项通过，均不是本次文档更新重新执行的结果。学员备注本轮本地结果：后端 384 项单元、7 项真实 PostgreSQL 集成、34 项密码 HTTP、26 项学生真实 HTTP（login / me / today / history 共 8 个端点）回归通过，前端 65 项与 Next 生产构建通过；本地已在隔离副本演练迁移并按新版镜像重建，未浏览器人工验收、未部署生产、未提交推送。
+
+## 8. 学员备注与历史老师昵称快照（2026-12-01）
+
+- **学员备注为 Web 管理端独占**：独立表 `user_admin_notes`，一学员一行，正文最多 800 字（Unicode 码点口径，服务端 `Array.from` 与 PostgreSQL `char_length` 同口径）；管理专用 `GET /api/admin/users/:userId/note` 与 `PUT /api/admin/users/:userId/note`（请求体 `{"content":"...","revision":N}`），老师/教导主任按学员当前班级权限读写，停用学员仍可写；读写在锁定 `users` 行的同一事务内校验。严格 revision 比对，不等返回 409，不自动合并或覆盖；无版本/操作历史，仅保留当前正文、最后修改署名与时间。
+- **署名与隔离**：备注署名取编辑老师的 `admins.username` 快照（`updated_by_username`），账号改名不回溯旧署名；GET 失败只影响备注区，不阻塞历史作业、不把失败当空备注；响应白名单 + `Cache-Control: no-store`。备注**不进入**学生 DTO、作业、历史作业快照、学生页面或小程序，学生真实 HTTP login / me / today / history 共 8 个端点已断言无备注字段。
+- **时间口径**：`updated_at` 为 `TIMESTAMPTZ`；旧库无时区 `TIMESTAMP` 迁移默认按执行会话的历史时区 `current_setting('TimeZone')` 解释，不硬编码 Asia/Shanghai；浏览器展示时显式按 Asia/Shanghai 格式化。
+- **历史老师昵称快照**：`user_assignments` 新增 `assigned_by_nickname_snapshot`，布置时写入老师昵称，历史记录展示该快照，老师后来改名不回溯；**存量历史只能在迁移时一次性回填昵称**。它与备注署名的 `admins.username` 来源不同、互不替代，不能互相回填。
+- **迁移与发布**（代码已实现，未在正式库执行）：正式发布前先 pg_dump 备份并在隔离副本演练；**先构建新版镜像**，再以一次性任务运行 `migrate-user-admin-notes.js --apply` 与 `migrate-assignment-teacher-snapshot.js --apply`，最后重建服务——旧容器不含这两个新脚本。仍用 `/root/player`、`video_player` 与 `docker-compose.yml` → `.local.yml` → `.production.yml` 三文件顺序（production 最后覆盖 local）；禁止 `down -v` / reset / seed。已有八表 visibility 与 auth_version 迁移不因本功能重复执行。

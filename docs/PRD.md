@@ -2,6 +2,7 @@
 
 > 版本：**v1.2（现行需求与交接同步版）** · 2026-11-18
 > 本次仅修正文档，不代表重新完成浏览器、真机或云端验收。最新规则覆盖旧阶段计划/历史设计稿的冲突描述；服务器部署、备份迁移见根 README，学生小程序差异见《PRD-小程序端学生功能》。
+> 2026-12-01 补充：学员备注（Web 管理端独占）与历史作业老师昵称快照规则，落点 §2.4 / §4.8 / §5.6 / §5.8 / §5.10 / §6 / §9；仅文档同步，不代表重新验收或已部署生产。
 > 定位：独立开发、内部使用的教学工具。文档目标是**让程序员（或 AI 编码助手）读完就能知道每一块要做什么**。  
 > 配套文档：`docs/开发计划-组件复用与实施.md`（怎么干、按什么顺序干）、`docs/design/guitar-home/design-spec.md`（视觉与交互规范 v2.0）、`docs/design/guitar-home/*.html`（页面设计稿）。
 
@@ -118,7 +119,7 @@
 
 规则：
 
-- 登录方式为账号 + 密码，nickname 仅展示；当前实现 username 是登录账号，account 为兼容字段，不能把 username 当昵称重新解释。
+- 登录方式为账号 + 密码，nickname 仅展示；当前实现 username 是登录账号，account 为兼容字段，不能把 username 当昵称重新解释。历史作业里的老师名取布置时保存的昵称快照 `assigned_by_nickname_snapshot`，老师改名不回溯，存量历史昵称只在迁移时一次性回填；它与学员备注署名取管理员 `username` 快照来源不同、互不替代。
 - 表字段以 db.js 和对应路由为准，表中 account/status 为业务口径，不表示两类账号的存储与验证完全相同；users 同时有 is_active，账号均有 auth_version。
 - 生产保留存量数据，字段变更先备份、隔离副本演练、人工批准再显式迁移，禁止按历史 M0 清空重建。
 - **账号字段边界校验**（新建与重置密码同规则，详见 §4.9）：
@@ -404,6 +405,7 @@
 - 原可用项点击实时复核 navigation 端点，仅 available 可跳转；失败资格静默转灰。Web focus/visibilitychange、小程序 onShow 重新查询，恢复公开后自动恢复。
 - 老师回填使用最新未删除批次接口 `/api/admin/users/:userId/assignments/latest`，过滤当前私密/删除目标，按稳定 ID 勾选；全失效仍回填该批要求，不退回旧批次。切换学员/乱序响应须防竞态。
 - 历史只读布置时标题快照，优先 assigned_object_title，再 assigned_video_title，均无时“已删除内容”；目标私密/删除/改名不改历史标题，所有角色历史条目均不可跳转、无私密 Toast。
+- 历史条目的老师名读布置时保存的昵称快照 `assigned_by_nickname_snapshot`，老师改名不回溯，存量历史昵称只在迁移时一次性回填；学员备注署名取管理员 `username`，两者来源不同、互不替代，备注不进入历史快照。
 - 同一次推送按 operation_id 聚合，历史时间倒序，不按日期覆盖；要求原文与换行保留，长文在栏目内滚动。
 - 删除操作保留追溯日志；不新增观看时长、学习进度统计。
 
@@ -691,6 +693,7 @@
 - **页面与交互**（参照 `student-manage.html`）：
   - 顶部两个筛选：**班级 + 学生**（学生可搜索）；**老师进入时班级筛选锁死本人班级**（一师多班可多选）；教导主任两个筛选自由
   - 选中学生后内容区两块：**历史作业**（该生的作业记录，复用 §5.10 的历史记录组装规则；按 operation 聚合，纯浏览不可点击）、**布置作业**（推送对象选择，推送区保持现有流程；下方分别填写「练习要求」与「提交要求」两个独立框）。**账号操作（停用/恢复/改密/重置）不在此页，统一到班级管理 §5.7**
+  - **学员备注**（2026-12-01 实现）：历史作业标题栏下方、搜索框上方固定备注卡片；一学员一份共享备注，可清空、最多 800 字、固定高度内部滚动，「修改备注」与「回到顶部」同置于标题栏右侧。仅教师 / 教导主任按班级权限读写，不进入作业、历史快照、学生页面或小程序；专项规则见下方。
   - **老师被停用态**：内容区替换为停用提示（标题「此账号已停用」+ 正文见 §8），不显示任何学生数据与操作
   - **老师暂无带班态**：提示「请联系教导主任获取工作内容」（见 §8）
   - **学生标记**（教导主任专属）：左列学生列表行内标记圆点 + 中列学生头部「标记学生 / 取消标记」按钮 + 左列区头「清除全部标记 · N」（专项规则见下方）
@@ -702,11 +705,19 @@
 | GET   | `/api/admin/users/:userId/assignments` | 同上            | 学生的学习记录         |
 | POST  | `/api/admin/users/:userId/assignments` | 同上            | 布置作业（推送，见 §5.8） |
 | POST  | `/api/admin/users/:userId/message`     | 同上            | 兼容旧留言入口；新页面不再显示留言区，练习要求与提交要求通过作业推送流程独立保存 |
+| GET   | `/api/admin/users/:userId/note`        | 同上            | 读取该学员备注（独立请求；失败只影响备注区，不阻塞历史列表） |
+| PUT   | `/api/admin/users/:userId/note`        | 同上            | 覆盖保存备注；严格 revision 比对，冲突返回 409 |
 | PATCH | `/api/admin/users/:id/status`          | 同上            | 停用 / 恢复（**停用时同步清除该生标记**） |
 | PATCH | `/api/admin/users/:id/class`           | 教导主任          | 调整学生班级          |
 | PATCH | `/api/admin/users/:id/mark`            | 教导主任          | **学生标记**：标记 / 取消标记（开关）  |
 | POST  | `/api/admin/users/marks/clear`         | 教导主任          | **一键清除全部学生的标记**    |
 
+- **学员备注专项规则（Web 管理端独占 · 2026-12-01 实现）**：
+  - **数据与接口**：独立表 `user_admin_notes`（`user_id` 主键、`content`、`updated_by_admin_id`、`updated_by_username`、`updated_at TIMESTAMPTZ`、`revision`）；GET/PUT `/api/admin/users/:userId/note` 管理专用、按学员当前班级权限校验，停用学员仍可写、普通老师不能跨班；无记录按空状态展示，首次保存 UPSERT 创建，不批量灌空行。
+  - **并发与署名**：PUT 带 `{"content":"...","revision":N}`，revision 必须为非负安全整数且与服务端严格相等，否则 409、保留草稿、不自动合并或覆盖；署名取编辑老师的 `admins.username` 快照，改名不回溯；无版本 / 操作历史，相同内容重复提交不递增 revision、不刷新署名与时间。
+  - **字数与时间**：按 Unicode 码点计数（≤800），输入法组合期间禁保存；数据库保存 TIMESTAMPTZ，旧无时区列迁移默认按执行会话历史时区解释，不硬编码 Asia/Shanghai，展示按 Asia/Shanghai 格式化为 `YYYY年M月D日 HH:mm`。
+  - **隔离与状态**：备注不进入作业、历史快照、学生 DTO、学生页面或小程序；加载失败不视为空备注、不允许覆盖保存；切学员立即清空正文 / 草稿 / 署名、右栏作业要求与 busy，并复位备注正文 scrollTop；浏览器前进 / 后退遇脏草稿先弹丢弃确认，busy 中只复位 URL 不弹窗。
+  - **验收**：800 字边界、并发 409、转班失权、停用学员可写、学生 / 游客不可读写；学生真实 HTTP login / me / today / history 共 8 个端点响应不含备注字段。
 - **学生标记专项规则（教导主任专属 · 2026-09-15 新增）**：
 
   - **用途**：给需要关注的学生打一个记号。**纯标记，无备注、无筛选、无排序、无导出、无批量勾选**——不扩展任何附加能力。
@@ -821,7 +832,7 @@
   - 作业身份一律为 `object_type + object_id`（分 P 落到真实 `part_id`），**P 序号、标题、URL 都不是身份，禁止按标题回填**（§4.8）
 
 - **数据与接口**：
-  - 表：`user_assignments`。真实字段：`user_id`、`video_id`、`object_type`、`object_id`、`part_id`、`operation_id`、`message`、`practice_requirement`、`submit_requirement`、`assigned_object_title`、`assigned_video_title`、`is_deleted`、`delete_reason`、`deleted_at`、`assigned_by_admin_id`（**没有** `title_snapshot` / `assignment_items` / `deleted_by` 这些字段；快照列是 `assigned_object_title` / `assigned_video_title`，见 §6）
+  - 表：`user_assignments`。真实字段：`user_id`、`video_id`、`object_type`、`object_id`、`part_id`、`operation_id`、`message`、`practice_requirement`、`submit_requirement`、`assigned_object_title`、`assigned_video_title`、`is_deleted`、`delete_reason`、`deleted_at`、`assigned_by_admin_id`、`assigned_by_nickname_snapshot`（**没有** `title_snapshot` / `assignment_items` / `deleted_by` 这些字段；历史标题快照列是 `assigned_object_title` / `assigned_video_title`，老师名快照列是 `assigned_by_nickname_snapshot`，见 §6）
   - 布置：`POST /api/admin/users/:userId/assignments`（白名单 `ASSIGNMENT_OBJECT_TYPES`）
   - 回填：`GET /api/admin/users/:userId/assignments/latest`（最新未删批次整批、稳定 ID）
   - 取消/删除：`PATCH /api/admin/assignments/:id/cancel`、`PATCH /api/admin/assignments/:id/delete`、`PATCH /api/admin/operations/:operationId/delete`
@@ -880,7 +891,7 @@
 - **页面与交互**（参照 `my-homework.html`）：按 `operation_id` **聚合**展示历次作业；每条记录按栏目显示作业内容、练习要求、提交要求、布置时间、老师姓名及删除信息。该历史记录组件与 §5.6 学生管理页中老师/教导主任看到的历史作业保持同构，不能另造一套字段或排序规则。
 - **数据与接口**：基于 `user_assignments` 按 `operation_id` 聚合；`GET /api/user/assignments/history` **已实现**（user-auth.routes.js）。管理端 `GET /api/admin/users/:userId/assignments` 复用同一查询/组装服务，仅按权限确定 userId 与展示能力。
 - **角色差异**：学员只能查看自己的历史作业；老师/教导主任可查看所选学生的同一历史记录。**历史条目对所有角色一律纯只读、不可点击、无任何跳转**（§4.8）；两端都保留练习要求和提交要求原文及换行。
-- **规则与边界**：历史按 `operation_id` 各批次**独立**展示（时间倒序），不按日期合并、不跨批覆盖；三栏均为空的记录不应存在；每条显示**布置时的标题快照**（`assigned_object_title` → `assigned_video_title` → 「已删除内容」），源内容后来的私密/删除/改名都不改历史标题、无私密 Toast；不显示学习进度。Web 学员历史接口当前过滤 is_deleted，管理端保留删除审计；小程序历史还可展示带删除标记/原因的记录。作业记录软删除与源内容删除是两回事：后者不得抹掉布置快照。双端软删除展示差异需单独确认，不在本次文档同步中改业务行为。
+- **规则与边界**：历史按 `operation_id` 各批次**独立**展示（时间倒序），不按日期合并、不跨批覆盖；三栏均为空的记录不应存在；每条显示**布置时的标题快照**（`assigned_object_title` → `assigned_video_title` → 「已删除内容」），源内容后来的私密/删除/改名都不改历史标题、无私密 Toast；老师名读布置时昵称快照 `assigned_by_nickname_snapshot`，老师改名不回溯、与备注署名的管理员 `username` 来源不同、互不替代；不显示学习进度。Web 学员历史接口当前过滤 is_deleted，管理端保留删除审计；小程序历史还可展示带删除标记/原因的记录。作业记录软删除与源内容删除是两回事：后者不得抹掉布置快照。双端软删除展示差异需单独确认，不在本次文档同步中改业务行为。
 - **验收标准**：
   1. 学员历史作业与老师/教导主任学生管理中的历史作业记录数量、排序、栏目内容一致
   2. 历次作业按 operation_id 聚合、时间倒序展示，同一天多次布置不覆盖
@@ -915,7 +926,7 @@
 
 以下表**已存在于** `backend/src/db.js` 的 `ensureAppSchema()`，开发时按需补列，不要另建重复表。`video_renditions`（清晰度多档，§4.7）**已随 M0 建成**（含 video_id / status 索引）。
 
-> 字段名以 `backend/src/db.js` 为准（2026-11-18 定点核对）。**注意**：`videos` 用 `title` / `cover_url`（不是 `name` / `cover`）；内容表用 `name` / `cover`（文本 path，不是 `cover_url`）；`admins`、`users` 均有 `auth_version`；`user_assignments` 的快照列是 `assigned_object_title` / `assigned_video_title`。
+> 字段名以 `backend/src/db.js` 为准（2026-11-18 定点核对）。**注意**：`videos` 用 `title` / `cover_url`（不是 `name` / `cover`）；内容表用 `name` / `cover`（文本 path，不是 `cover_url`）；`admins`、`users` 均有 `auth_version`；`user_assignments` 的历史标题快照列是 `assigned_object_title` / `assigned_video_title`，老师名快照列是 `assigned_by_nickname_snapshot`；学员备注独立表为 `user_admin_notes`。
 
 | 表                                     | 用途             | 关键字段                                                                                  |
 | ------------------------------------- | -------------- | ------------------------------------------------------------------------------------- |
@@ -925,7 +936,8 @@
 | `users`                               | 学员             | username, account, nickname, password_hash, class_id, status, is_active, **is_marked**, **auth_version** |
 | `teaching_classes`                    | 班级             | name, teacher_id, is_active                                                           |
 | `teacher_classes`                     | 老师↔班级（多对多）     | teacher_id, class_id                                                                  |
-| `user_assignments`                    | 作业推送与历史记录     | user_id, video_id, object_type, object_id, part_id, operation_id, message, practice_requirement, submit_requirement, **assigned_object_title**, **assigned_video_title**, is_deleted, delete_reason, deleted_at, assigned_by_admin_id, created_at |
+| `user_assignments`                    | 作业推送与历史记录     | user_id, video_id, object_type, object_id, part_id, operation_id, message, practice_requirement, submit_requirement, **assigned_object_title**, **assigned_video_title**, is_deleted, delete_reason, deleted_at, assigned_by_admin_id, **assigned_by_nickname_snapshot**, created_at |
+| `user_admin_notes`                    | 学员备注（Web 管理端独占） | user_id（主键）, content（≤800）, updated_by_admin_id, **updated_by_username**, **updated_at（TIMESTAMPTZ）**, revision |
 | `track_points` / `track_collections`  | 曲目 / 曲谱集       | **visibility**, name, cover, description, updated_at                                  |
 | `track_parts`                         | 曲目分 P          | **visibility**, track_id, part_no, video_id, title, duration                          |
 | `track_collection_items`              | 曲谱集↔曲目（**旧名 `collection_tracks` 已废**） | collection_id, track_id, sort_order                                          |
@@ -958,7 +970,7 @@
 | 域                      |  状态 | 说明                         |
 | ---------------------- | :-: | -------------------------- |
 | `/api/auth/*`          |  ✅  | 兼容登录入口                     |
-| `/api/admin/*`         |  ✅  | 账号、班级、学生管理、作业推送（含 latest / 改密 / 重置 / admins/:id/status） |
+| `/api/admin/*`         |  ✅  | 账号、班级、学生管理、作业推送（含 latest / 改密 / 重置 / admins/:id/status）、学员备注 GET/PUT `/users/:userId/note` |
 | `/api/user/*`          |  ✅  | 学员登录、me、logout、本人改密、今日作业、历史作业、作业 navigation |
 | `/api/tracks/*`        |  ✅  | 曲目/曲谱集/P/分片直传（17 个接口）      |
 | `/api/knowledge/*`     |  ✅  | 知识点区同构（17 个接口）             |
@@ -1061,7 +1073,9 @@
 |  23 | 稳定作业今日态：改名/换封面/P 重排显示当前标题、封面、P 序号（P2→P3 显示当前 P3）；private/missing 原位灰框「此资料已经被老师更改」、无封面无导航、点击零请求零 Toast；`navigation` 复核仅 available 可跳；恢复公开后下次查询自动恢复 | §4.8 / §5.8 / §5.9 |
 |  24 | 回填/latest：按稳定 ID 过滤无效目标，全失效仍回填最新未删批次要求、不退旧批；历史按 operation 各批独立、全只读布置时快照、任何角色都不跳转无私密 Toast | §4.8 / §5.8 / §5.10 |
 |  25 | 业务可见性：P→课程→合集派生 public，8 表 visibility（含两合集）、附件独立、图书馆无私密；学生/游客仅公开、有效教师主任可私密；私密不能新布置作业、已有作业前置可改私密不返回 409、学生前置隐藏；非文件加密 Type A 已移除、已知直链不可追回 | §4.10 |
-|  26 | 迁移纪律：存量生产库不自动 ALTER；备份副本演练后显式执行 `migrate-content-visibility.js` / `migrate-auth-version.js --apply`；清空测试库仅限历史测试环境、禁止对生产重做。**本表为需求验收口径，✅ 不等于已上线/真机验收** | §2.4 / §4.10 / §9 |
+|  26 | 迁移纪律：存量生产库不自动 ALTER；备份副本演练后显式执行 `migrate-content-visibility.js` / `migrate-auth-version.js --apply`；若含学员备注功能还须显式执行 `migrate-user-admin-notes.js` / `migrate-assignment-teacher-snapshot.js --apply`（先构建新镜像再一次性运行，旧容器无新脚本）；清空测试库仅限历史测试环境、禁止对生产重做。**本表为需求验收口径，✅ 不等于已上线/真机验收** | §2.4 / §4.10 / §9 |
+|  27 | 学员备注：Web 管理端独占的独立表 `user_admin_notes`，一学员一行、≤800 字、无版本历史；GET/PUT `/api/admin/users/:userId/note` 按班级权限读写，严格 revision 409，署名取管理员 `username` 快照；不进入作业 / 历史快照 / 学生 DTO / 小程序；旧无时区列迁移按执行会话历史时区解释，展示按 Asia/Shanghai | §2.4 / §5.6 / §6 |
+|  28 | 历史老师名快照：布置时写 `assigned_by_nickname_snapshot`，改名不回溯、存量历史昵称只在迁移时一次性回填；与备注署名 `username` 来源不同、互不替代 | §2.4 / §4.8 / §5.8 / §5.10 / §6 |
 
 ---
 

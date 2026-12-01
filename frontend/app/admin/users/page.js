@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import AppNav from '../../../components/ui/AppNav.js';
+import NoteModal from '../../../components/ui/NoteModal.js';
 import styles from './page.module.css';
 import {
   createUserAssignment,
@@ -12,6 +13,7 @@ import {
   fetchKnowledgeLibrary,
   fetchKnowledgePointById,
   fetchLatestUserAssignment,
+  fetchManagedUserNote,
   fetchManagedUsers,
   fetchTrackById,
   fetchTrackLibrary,
@@ -27,33 +29,40 @@ import {
   mergeContentOptionsWithSelection
 } from '../../../lib/assignmentViewLogic.js';
 
+import { beijingDateTime, beijingHistoryParts, historyMatches } from '../../../lib/adminHistoryLogic.js';
+import {
+  buildUserUrl,
+  decidePopState,
+  makeNavState,
+  readNavIndex,
+  userIdFromUrl
+} from '../../../lib/userNavigationLogic.js';
+import {
+  NOTE_MAX_CODE_POINTS,
+  countNoteCodePoints,
+  normalizeNoteContent,
+  isNoteOverLimit,
+  isNoteDirty,
+  isNoteConflict,
+  isAbortError,
+  createNoteRequestGuard,
+  canOpenNoteEditor
+} from '../../../lib/noteLogic.js';
+
 const REQUIREMENT_MAX_LENGTH = 1000;
 const MAX_ASSIGNMENTS = 5;
 const STUDENT_LIST_SCROLL_KEY = 'admin:users:student-list-scroll-top';
 const HISTORY_LIST_SCROLL_PREFIX = 'admin:users:history-list-scroll-top:';
 
-function operationSearchText(operation) {
-  return [
-    operation.practice_requirement,
-    operation.submit_requirement,
-    ...(operation.videos || []).map((item) => item.title)
-  ].filter(Boolean).join(' ').toLowerCase();
-}
-
-function formatDate(dateString) {
-  if (!dateString) return '—';
-  return new Date(dateString).toLocaleString('zh-CN');
-}
 
 function dayLabel(dateString) {
   if (!dateString) return '—';
-  const date = new Date(dateString);
-  return `${date.getMonth() + 1}月${date.getDate()}日`;
+  return beijingHistoryParts(dateString)?.day || '—';
 }
 
 function timeLabel(dateString) {
   if (!dateString) return '—';
-  return new Date(dateString).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  return beijingHistoryParts(dateString)?.time || '—';
 }
 
 function initial(name) {
@@ -93,9 +102,15 @@ export default function AdminUsersPage() {
   const [practiceRequirement, setPracticeRequirement] = useState('');
   const [submitRequirement, setSubmitRequirement] = useState('');
   const [historyKeyword, setHistoryKeyword] = useState('');
-  const [studentNote, setStudentNote] = useState({ content: '', updated_by_username: '', updated_at: null, revision: 0 });
+  const [historyStart, setHistoryStart] = useState('');
+  const [historyEnd, setHistoryEnd] = useState('');
+  // 备注独立于作业列表加载：null 表示未加载，失败时保留错误但不阻塞历史作业。
+  const [studentNote, setStudentNote] = useState(null);
   const [noteDraft, setNoteDraft] = useState('');
+  const [noteLoading, setNoteLoading] = useState(false);
+  const [noteError, setNoteError] = useState('');
   const [noteBusy, setNoteBusy] = useState(false);
+  const [noteModal, setNoteModal] = useState(null); // { view: 'edit'|'discard'|'conflict'|'reload-confirm', error, reloadError }
   const [modal, setModal] = useState(null);
   const [selectedObjects, setSelectedObjects] = useState([]);
   const [pushKeyword, setPushKeyword] = useState('');
@@ -114,13 +129,34 @@ export default function AdminUsersPage() {
   const selectedUserIdRef = useRef(null);
   const assignmentsRequestRef = useRef({ userId: null, version: 0 });
   const fillRequestRef = useRef({ userId: null, version: 0 });
+  const noteGuardRef = useRef(null);
+  if (!noteGuardRef.current) noteGuardRef.current = createNoteRequestGuard();
+  const noteAbortRef = useRef(null);
+  const editNoteButtonRef = useRef(null);
+
+  // 浏览器历史导航：每条由本页写入的历史条目带唯一递增索引与学员 ID。
+  // committedIdxRef 是当前展示学员所在条目；pendingNavRef 是被脏草稿阻塞的待办目标。
+  const committedIdxRef = useRef(null);
+  const pendingNavRef = useRef(null);
+  // 备注弹窗绑定的学员：保存/重载必须写到打开弹窗的那位学员，不能被切人改写。
+  const noteModalUserIdRef = useRef(null);
+  // popstate 回调用 ref 读取最新值，避免 React 闭包过期误判脏草稿 / 忙碌。
+  const noteDraftRef = useRef('');
+  const studentNoteRef = useRef(null);
+  const noteBusyRef = useRef(false);
+  // 备注弹窗是否挂载：只有弹窗打开时的草稿才算「未保存」，
+  // 避免弹窗已关闭但 noteDraft 残留脏值引发误确认。
+  const noteModalRef = useRef(null);
+  const usersRef = useRef([]);
+  const studentNoteContentRef = useRef(null);
+
+  useEffect(() => { noteDraftRef.current = noteDraft; }, [noteDraft]);
+  useEffect(() => { studentNoteRef.current = studentNote; }, [studentNote]);
+  useEffect(() => { noteBusyRef.current = noteBusy; }, [noteBusy]);
+  useEffect(() => { noteModalRef.current = noteModal; }, [noteModal]);
+  useEffect(() => { usersRef.current = users; }, [users]);
 
   const isSuperAdmin = admin?.role === 'super_admin';
-
-  function getUrlParams() {
-    if (typeof window === 'undefined') return new URLSearchParams();
-    return new URLSearchParams(window.location.search);
-  }
 
   function readSavedScroll(key) {
     if (typeof window === 'undefined') return 0;
@@ -133,21 +169,109 @@ export default function AdminUsersPage() {
     window.sessionStorage.setItem(key, String(Math.max(0, Math.round(top || 0))));
   }
 
+  // 同步地址栏：push 用于列表点击（唯一新增历史条目的入口，且带索引），
+  // replace 用于首屏 / URL 已带 user 时补齐索引。两条路径都不产生重复条目。
   function syncSelectedUserUrl(userId, { replace = false } = {}) {
     if (typeof window === 'undefined') return;
-    const params = getUrlParams();
-    params.set('user', String(userId));
-    const nextUrl = `/admin/users?${params.toString()}`;
-    if (`${window.location.pathname}${window.location.search}` === nextUrl) return;
-    const method = replace ? 'replaceState' : 'pushState';
-    window.history[method](null, '', nextUrl);
+    const nextUrl = buildUserUrl(window.location.search, userId);
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    const currentState = window.history.state;
+    const currentIdx = readNavIndex(currentState);
+
+    if (currentUrl === nextUrl) {
+      // URL 已是目标：不新增历史条目；仅在没有索引时补齐（首屏带 user 参数），
+      // 或把已有索引登记为基准，供后续前进/后退判定使用。
+      if (currentIdx == null) {
+        const idx = committedIdxRef.current ?? 0;
+        window.history.replaceState(makeNavState(currentState, idx, userId), '', nextUrl);
+        committedIdxRef.current = idx;
+      } else {
+        committedIdxRef.current = currentIdx;
+      }
+      return;
+    }
+
+    const nextIndex = replace
+      ? (currentIdx ?? committedIdxRef.current ?? 0)
+      : (committedIdxRef.current ?? currentIdx ?? 0) + 1;
+    window.history[replace ? 'replaceState' : 'pushState'](
+      makeNavState(currentState, nextIndex, userId),
+      '',
+      nextUrl
+    );
+    committedIdxRef.current = nextIndex;
+  }
+
+  function invalidatePendingRequests() {
+    assignmentsRequestRef.current.version += 1;
+    fillRequestRef.current.version += 1;
+    noteGuardRef.current.invalidate();
+  }
+
+  // 所有切换学员的入口（列表点击、URL popstate）都走这里：先失效在途请求并同步 ref，
+  // 迟到响应不得回写新学员状态；URL 回退不需要再写 history。
+  function applySelectedUser(userId, { syncUrl = true, replace = false } = {}) {
+    if (userId == null) return;
+    if (userId !== selectedUserIdRef.current) {
+      if (studentListRef.current) saveScroll(STUDENT_LIST_SCROLL_KEY, studentListRef.current.scrollTop);
+      if (historyListRef.current && selectedUserIdRef.current) saveScroll(`${HISTORY_LIST_SCROLL_PREFIX}${selectedUserIdRef.current}`, historyListRef.current.scrollTop);
+      invalidatePendingRequests();
+      selectedUserIdRef.current = userId;
+      setSelectedUserId(userId);
+    }
+    if (syncUrl) syncSelectedUserUrl(userId, { replace });
   }
 
   function selectUser(userId, { replace = false } = {}) {
-    if (studentListRef.current) saveScroll(STUDENT_LIST_SCROLL_KEY, studentListRef.current.scrollTop);
-    if (historyListRef.current && selectedUserId) saveScroll(`${HISTORY_LIST_SCROLL_PREFIX}${selectedUserId}`, historyListRef.current.scrollTop);
-    setSelectedUserId(userId);
-    syncSelectedUserUrl(userId, { replace });
+    applySelectedUser(userId, { replace });
+  }
+
+  // 提交一次历史导航：登记索引、切到目标学员。
+  // navigate=true 表示浏览器还停在提交条目（确认丢弃后需要 go 到目标条目）；
+  // popstate 直接提交时浏览器已到目标条目，传 false 避免再次 go。
+  function commitNavigation(userId, index, { navigate = true } = {}) {
+    const delta = index - committedIdxRef.current;
+    committedIdxRef.current = index;
+    pendingNavRef.current = null;
+    if (navigate && Number.isInteger(delta) && delta !== 0 && typeof window !== 'undefined') {
+      window.history.go(delta);
+    }
+    applySelectedUser(userId, { syncUrl: false });
+  }
+
+  // 将 URL 反向复位到当前提交条目：history.go 不改变历史条目数量，
+  // 不会像 pushState 那样污染历史；随后的 popstate 因索引等于 committed 被忽略。
+  function restoreCommittedUrl(delta) {
+    if (Number.isInteger(delta) && delta !== 0 && typeof window !== 'undefined') {
+      window.history.go(delta);
+    }
+  }
+
+  // 未索引外部条目无法用 history.go 定位（没有索引可算位移）：用 replaceState
+  // 覆盖当前条目的 URL 并登记新索引后提交。不 push、不新增历史条目；
+  // 不保留外部条目原 URL 是该异常兜底修复错位的合理代价，常规索引路径不受影响。
+  function commitUnindexedNavigation(userId) {
+    if (typeof window === 'undefined') return;
+    const state = window.history.state;
+    const nextIndex = (committedIdxRef.current ?? 0) + 1;
+    const nextUrl = buildUserUrl(window.location.search, userId);
+    window.history.replaceState(makeNavState(state, nextIndex, userId), '', nextUrl);
+    committedIdxRef.current = nextIndex;
+    pendingNavRef.current = null;
+    applySelectedUser(userId, { syncUrl: false });
+  }
+
+  // 未索引条目上的保护性复位：replaceState 把地址栏写回已提交学员，
+  // 不 push、不清草稿、不改待办目标；因无索引可算位移，不能用 history.go。
+  function restoreCommittedUrlViaReplace() {
+    if (typeof window === 'undefined') return;
+    const userId = selectedUserIdRef.current;
+    if (userId == null) return;
+    const state = window.history.state;
+    const index = committedIdxRef.current ?? 0;
+    const nextUrl = buildUserUrl(window.location.search, userId);
+    window.history.replaceState(makeNavState(state, index, userId), '', nextUrl);
+    committedIdxRef.current = index;
   }
 
   useEffect(() => {
@@ -164,16 +288,19 @@ export default function AdminUsersPage() {
     if (!userId) return;
     const version = ++assignmentsRequestRef.current.version;
     assignmentsRequestRef.current.userId = userId;
-    const result = await fetchUserAssignments(userId);
-    // 每次加载都递增版本，切学员后旧请求版本落后，不得回写学员/历史/要求状态。
-    if (version !== assignmentsRequestRef.current.version) return;
-    setSelectedUser(result.data.user);
-    setStudentNote(result.data.note || { content: '', updated_by_username: '', updated_at: null, revision: 0 });
-    setNoteDraft(result.data.note?.content || '');
-    setOperations(result.data.operations || []);
-    setPracticeRequirement('');
-    setSubmitRequirement('');
-    setStatus('');
+    try {
+      const result = await fetchUserAssignments(userId);
+      // 版本与学员 ID 双校验：切学员后的旧响应/旧错误都不得回写当前学员状态。
+      if (!isResponseCurrent({ requestVersion: version, currentVersion: assignmentsRequestRef.current.version, requestedUserId: userId, currentUserId: selectedUserIdRef.current })) return;
+      setSelectedUser(result.data.user);
+      setOperations(result.data.operations || []);
+      setPracticeRequirement('');
+      setSubmitRequirement('');
+      setStatus('');
+    } catch (error) {
+      if (!isResponseCurrent({ requestVersion: version, currentVersion: assignmentsRequestRef.current.version, requestedUserId: userId, currentUserId: selectedUserIdRef.current })) return;
+      setStatus(error.message || '获取推送记录失败');
+    }
   }
 
   async function loadContentOptions() {
@@ -236,33 +363,138 @@ export default function AdminUsersPage() {
 
   useEffect(() => {
     if (users.length === 0) return;
-    const params = getUrlParams();
-    const urlUserId = Number(params.get('user'));
+    const urlUserId = userIdFromUrl(window.location.search);
     const fallbackId = users[0].id;
     const nextUserId = users.some((user) => user.id === urlUserId) ? urlUserId : fallbackId;
     setSelectedUserId((current) => current || nextUserId);
-    if (String(params.get('user') || '') !== String(nextUserId)) {
-      syncSelectedUserUrl(nextUserId, { replace: true });
-    }
+    // 无论 URL 是否已是目标学员，都走一次同步：URL 不一致时修正，
+    // 一致时只补齐 / 登记 history.state 索引，保证前进后退判定有基准。
+    syncSelectedUserUrl(nextUserId, { replace: true });
   }, [users]);
 
   useEffect(() => {
     selectedUserIdRef.current = selectedUserId;
-    if (selectedUserId) {
-      loadAssignments(selectedUserId).catch((error) => setStatus(error.message));
-      setSelectedObjects([]);
-      setHistoryKeyword('');
-    }
+    // 切学员立即失效所有在途请求并取消旧备注请求；迟到响应/错误不得回写当前学员。
+    invalidatePendingRequests();
+    noteAbortRef.current?.abort();
+    const controller = new AbortController();
+    noteAbortRef.current = controller;
+
+    // 立即清空上一位学员的残留状态（含备注、草稿、错误、日期筛选）。
+    setSelectedUser(null);
+    setOperations([]);
+    setStudentNote(null);
+    setNoteDraft('');
+    setNoteLoading(false);
+    setNoteError('');
+    setNoteBusy(false);
+    setNoteModal(null);
+    setHistoryKeyword('');
+    setHistoryStart('');
+    setHistoryEnd('');
+    setSelectedObjects([]);
+    // 右栏作业草稿与回填 busy 也要清空，避免上一位学员的练习/提交要求残留到新学员。
+    setPracticeRequirement('');
+    setSubmitRequirement('');
+    setFillBusy(false);
+    setStatus('');
+    // 切学员时备注正文显式回到顶部（正文带 key=user 会重挂载，这里兜底）。
+    requestAnimationFrame(() => { if (studentNoteContentRef.current) studentNoteContentRef.current.scrollTop = 0; });
+
+    if (!selectedUserId) return () => controller.abort();
+
+    loadAssignments(selectedUserId);
+    loadNote(selectedUserId, { signal: controller.signal });
+    return () => controller.abort();
   }, [selectedUserId]);
 
   useEffect(() => {
-    if (!modal) return undefined;
+    if (!modal && !noteModal) return undefined;
     function handleEscape(event) {
-      if (event.key === 'Escape') setModal(null);
+      if (event.key !== 'Escape') return;
+      // 保存/重载中由 requestCloseNoteModal 拦截；其余情况正常关闭。
+      if (noteModal) requestCloseNoteModal();
+      else setModal(null);
     }
     window.addEventListener('keydown', handleEscape);
     return () => window.removeEventListener('keydown', handleEscape);
-  }, [modal]);
+  }, [modal, noteModal, noteBusy, noteDraft, studentNote]);
+
+  // 浏览器前进/后退改变 URL 时按纯逻辑判定：提交 / 反向复位 / 忽略。
+  // 判定数据全部来自 ref，避免闭包过期；反向复位用 history.go，不新增历史条目。
+  useEffect(() => {
+    function handlePopState(event) {
+      const eventIndex = readNavIndex(event.state);
+      const urlUserId = userIdFromUrl(window.location.search);
+      const decision = decidePopState({
+        eventIndex,
+        committedIndex: committedIdxRef.current,
+        committedUserId: selectedUserIdRef.current,
+        urlUserId,
+        knownUserIds: usersRef.current.map((user) => user.id),
+        // 只有备注弹窗打开时的脏草稿才触发丢弃确认；弹窗已关闭则视为无保护。
+        dirty: Boolean(noteModalRef.current)
+          && isNoteDirty(noteDraftRef.current, studentNoteRef.current?.content || ''),
+        busy: noteBusyRef.current,
+        pendingNav: pendingNavRef.current
+      });
+
+      if (decision.kind === 'ignore') return;
+
+      if (decision.kind === 'restore-only') {
+        restoreCommittedUrl(decision.restoreDelta);
+        return;
+      }
+
+      if (decision.kind === 'adopt') {
+        // 外部未索引条目：不 push、不 go，replaceState 登记索引并提交目标学员。
+        commitUnindexedNavigation(decision.userId);
+        return;
+      }
+
+      if (decision.kind === 'replace-restore') {
+        if (decision.reason === 'dirty') {
+          // 目标索引未知：记下待办目标，复位 URL 后弹既有丢弃确认；
+          // 确认后由 discardNoteDraft 用 replace 覆盖当前 URL 并切换。
+          pendingNavRef.current = decision.target;
+          const targetUser = usersRef.current.find((user) => user.id === decision.target.userId);
+          setNoteModal((current) => ({
+            ...(current || { error: '', reloadError: '' }),
+            view: 'discard',
+            fromNavigation: true,
+            navTargetLabel: targetUser ? (targetUser.nickname || targetUser.username) : '',
+            returnView: current?.view === 'discard' ? current.returnView : (current?.view || 'edit')
+          }));
+        }
+        // busy / invalid-user / pending-nav：只复位 URL，不清草稿、不弹窗、不改待办目标。
+        restoreCommittedUrlViaReplace();
+        return;
+      }
+
+      if (decision.kind === 'block-and-restore') {
+        if (decision.reason === 'dirty') {
+          // 记住目标学员，先复位地址栏再弹既有丢弃确认；
+          // 确认丢弃切目标，继续编辑则保留当前学员。
+          pendingNavRef.current = decision.target;
+          setNoteModal((current) => ({
+            ...(current || { error: '', reloadError: '' }),
+            view: 'discard',
+            returnView: current?.view === 'discard' ? current.returnView : (current?.view || 'edit')
+          }));
+        }
+        // busy 不清草稿、不弹窗，只保留当前学员 URL。
+        restoreCommittedUrl(decision.restoreDelta);
+        return;
+      }
+
+      if (decision.kind === 'commit') {
+        // 浏览器已到目标条目，不再 go；只更新索引并切学员。
+        commitNavigation(decision.userId, decision.index, { navigate: false });
+      }
+    }
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   useEffect(() => {
     function closePicker(event) {
@@ -299,10 +531,9 @@ export default function AdminUsersPage() {
   }, [contentOptions, pushKeyword, pushScope]);
 
   const filteredOperations = useMemo(() => {
-    const keyword = historyKeyword.trim().toLowerCase();
-    if (!keyword) return operations;
-    return operations.filter((operation) => operationSearchText(operation).includes(keyword));
-  }, [historyKeyword, operations]);
+    return operations.filter((operation) => historyMatches(operation, { keyword: historyKeyword, start: historyStart, end: historyEnd }));
+  }, [historyKeyword, historyStart, historyEnd, operations]);
+  const invalidHistoryRange = Boolean(historyStart && historyEnd && historyStart > historyEnd);
 
   useEffect(() => {
     if (!historyListRef.current || !selectedUserId) return;
@@ -434,28 +665,156 @@ export default function AdminUsersPage() {
   }
 
 
-  async function saveStudentNote() {
-    if (!selectedUserId || noteBusy || !selectedUser) return false;
-    const userId = selectedUserId;
-    const content = noteDraft.replace(/\r\n?/g, '\n');
-    if (Array.from(content).length > 800) {
-      setStatus('学员备注最多800字');
+  // ---- 学员备注：独立加载 / 错误 / 重试，失败不阻塞历史作业 ----
+  async function loadNote(userId, { signal, retry = false } = {}) {
+    if (!userId) return null;
+    const guard = noteGuardRef.current;
+    const token = guard.begin(userId);
+    setNoteLoading(true);
+    setNoteError('');
+    if (!retry) {
+      setStudentNote(null);
+      setNoteDraft('');
+    }
+    try {
+      const result = await fetchManagedUserNote({ userId, signal });
+      if (!guard.isCurrent(token)) return null;
+      const note = result.data || { content: '', updated_by_username: '', updated_at: null, revision: 0 };
+      setStudentNote(note);
+      setNoteDraft(note.content || '');
+      return note;
+    } catch (error) {
+      if (!guard.isCurrent(token) || isAbortError(error)) return null;
+      setNoteError(error.message || '获取学员备注失败');
+      setStudentNote(null);
+      return null;
+    } finally {
+      if (guard.isCurrent(token)) setNoteLoading(false);
+    }
+  }
+
+  function retryLoadNote() {
+    if (!selectedUserId) return;
+    noteAbortRef.current?.abort();
+    const controller = new AbortController();
+    noteAbortRef.current = controller;
+    loadNote(selectedUserId, { signal: controller.signal, retry: true });
+  }
+
+  function openNoteEditor() {
+    if (!canOpenNoteEditor({ loaded: Boolean(studentNote), busy: noteBusy })) return;
+    setModal(null);
+    // 保存/重载绑定打开弹窗时的学员，后续任何切人都不得改写请求对象。
+    noteModalUserIdRef.current = selectedUserIdRef.current;
+    setNoteDraft(studentNote.content || '');
+    setNoteModal({ view: 'edit', error: '', reloadError: '' });
+  }
+
+  function closeNoteModal() {
+    setNoteModal(null);
+    // 关闭后把焦点还给「修改备注」按钮。
+    requestAnimationFrame(() => editNoteButtonRef.current?.focus());
+  }
+
+  function requestCloseNoteModal() {
+    if (noteBusy) return; // 保存/重载中禁止关闭（Esc、遮罩、取消按钮统一走这里）
+    // 重载确认视图不是“丢弃已确认”：Esc / 遮罩先退回冲突视图，不静默重载。
+    if (noteModal?.view === 'reload-confirm') {
+      setNoteModal((current) => current ? { ...current, view: 'conflict', reloadError: '' } : current);
       return;
     }
+    if (isNoteDirty(noteDraft, studentNote?.content || '')) {
+      // 主动关闭触发的丢弃确认：明确不是导航，避免沿用上一次导航文案。
+      setNoteModal((current) => current ? {
+        ...current,
+        view: 'discard',
+        fromNavigation: false,
+        navTargetLabel: '',
+        returnView: current.view === 'discard' ? current.returnView : current.view
+      } : current);
+      return;
+    }
+    closeNoteModal();
+  }
+
+  function discardNoteDraft() {
+    const pending = pendingNavRef.current;
+    setNoteDraft(studentNoteRef.current?.content || '');
+    closeNoteModal();
+    if (!pending) return;
+    if (pending.index == null) {
+      // 外部未索引条目：目标索引未知，无法 history.go；
+      // 丢弃后 replace 当前 URL 到目标并切换。
+      commitUnindexedNavigation(pending.userId);
+    } else {
+      // 常规索引路径：切到目标学员并 go 到目标历史条目。
+      commitNavigation(pending.userId, pending.index);
+    }
+  }
+
+  function continueEditNote() {
+    // 继续编辑即放弃待办的历史导航，保留当前学员与已复位的 URL。
+    pendingNavRef.current = null;
+    setNoteModal((current) => current ? { ...current, view: current.returnView || 'edit' } : current);
+  }
+
+  async function reloadNoteFromConflict() {
+    const userId = noteModalUserIdRef.current ?? selectedUserIdRef.current;
+    if (!userId || noteBusy) return;
+    const guard = noteGuardRef.current;
+    const token = guard.begin(userId);
     setNoteBusy(true);
+    setNoteModal((current) => current ? { ...current, reloadError: '' } : current);
     try {
-      const result = await updateManagedUserNote({ userId, content, revision: studentNote.revision });
-      if (selectedUserIdRef.current !== userId) return;
-      const note = result.data || {};
+      const result = await fetchManagedUserNote({ userId });
+      if (!guard.isCurrent(token)) return;
+      const note = result.data || { content: '', updated_by_username: '', updated_at: null, revision: 0 };
+      setStudentNote(note);
+      setNoteDraft(note.content || '');
+      setNoteModal((current) => current ? { ...current, view: 'edit', reloadError: '' } : current);
+    } catch (error) {
+      if (!guard.isCurrent(token) || isAbortError(error)) return;
+      // 重载失败：草稿与旧版本都保留，允许再次重试。
+      setNoteModal((current) => current ? { ...current, reloadError: error.message || '重新载入失败，请重试' } : current);
+    } finally {
+      if (guard.isCurrent(token)) setNoteBusy(false);
+    }
+  }
+
+  async function saveStudentNote() {
+    // 写回对象固定为打开弹窗的学员，避免历史切换 / 竞态把备注写到别人名下。
+    const userId = noteModalUserIdRef.current ?? selectedUserIdRef.current;
+    if (!userId || noteBusy || !studentNote) return false;
+    const guard = noteGuardRef.current;
+    // 捕获 userId 与请求序号：切学员后迟到的保存响应不得关闭新学员弹窗。
+    const token = guard.begin(userId);
+    const revision = studentNote.revision;
+    const content = normalizeNoteContent(noteDraft);
+    if (isNoteOverLimit(content)) {
+      setNoteModal((current) => current ? { ...current, error: `备注最多 ${NOTE_MAX_CODE_POINTS} 字` } : current);
+      return false;
+    }
+    setNoteBusy(true);
+    setNoteModal((current) => current ? { ...current, error: '' } : current);
+    try {
+      const result = await updateManagedUserNote({ userId, content, revision });
+      if (!guard.isCurrent(token)) return false;
+      const note = result.data || studentNote;
       setStudentNote(note);
       setNoteDraft(note.content || '');
       setStatus('学员备注已保存');
       return true;
     } catch (error) {
-      if (selectedUserIdRef.current === userId) setStatus(error.message);
+      if (!guard.isCurrent(token)) return false;
+      if (isNoteConflict(error)) {
+        // 409：保留草稿，展示重新载入 / 确认丢弃。
+        setNoteModal((current) => current ? { ...current, view: 'conflict', error: '', reloadError: '' } : current);
+      } else {
+        setNoteModal((current) => current ? { ...current, error: error.message || '保存学员备注失败' } : current);
+      }
       return false;
     } finally {
-      setNoteBusy(false);
+      if (guard.isCurrent(token)) setNoteBusy(false);
     }
   }
 
@@ -488,6 +847,8 @@ export default function AdminUsersPage() {
   const accountName = admin.nickname || admin.username;
   const isDisabledTeacher = admin.role === 'teacher' && admin.status === 'disabled';
   const noClass = classes.length === 0 && !isSuperAdmin;
+  // 备注署名时间显式按 Asia/Shanghai 解析，不依赖浏览器本机时区。
+  const noteSignatureTime = studentNote?.updated_at ? beijingDateTime(studentNote.updated_at) : null;
 
   if (isDisabledTeacher) {
     return (
@@ -562,32 +923,42 @@ export default function AdminUsersPage() {
                 <h2>历史作业</h2>
                 <span className="meta num">{operations.length ? `${filteredOperations.length}/${operations.length} 次记录` : '—'}</span>
                 <button type="button" className="hist-top" onClick={() => historyListRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}>回到顶部</button>
-                <button type="button" className="hist-top" onClick={() => { if (selectedUser) { setNoteDraft(studentNote.content || ''); setModal({ type: 'editNote' }); } }} disabled={!selectedUser || noteBusy}>修改备注</button>
+                <button ref={editNoteButtonRef} type="button" className="hist-top" onClick={openNoteEditor} disabled={!canOpenNoteEditor({ loaded: Boolean(studentNote), busy: noteBusy })}>修改备注</button>
               </div>
               {selectedUser ? (
                 <section className="student-note" aria-label="学员备注">
                   <div className="student-note-head">
                     <strong>学员备注</strong>
-                    <span className="student-note-meta">{studentNote.updated_by_username || '尚未修改'}{studentNote.updated_at ? ` · ${formatDate(studentNote.updated_at)} 修改` : ''}</span>
-                    <span className="student-note-count">{Array.from(noteDraft).length} / 800</span>
+                    <span className="student-note-meta" title={`${selectedUser.nickname || ''} ${selectedUser.username || ''}`}>
+                      {selectedUser.nickname || selectedUser.username}{selectedUser.nickname && selectedUser.username ? `（${selectedUser.username}）` : ''}
+                      {studentNote?.updated_by_username ? ` · ${studentNote.updated_by_username}${noteSignatureTime ? ` ${noteSignatureTime}` : ''} 修改` : ''}
+                    </span>
+                    <span className="student-note-count">{countNoteCodePoints(studentNote?.content || '')} / {NOTE_MAX_CODE_POINTS}</span>
                   </div>
-                  <div className="student-note-content">{studentNote.content || '暂无学员备注'}</div>
+                  <div
+                    key={`note-content:${selectedUserId}`}
+                    ref={studentNoteContentRef}
+                    className="student-note-content"
+                  >
+                    {noteLoading ? '正在载入备注…' : noteError ? <span className="note-load-error">{noteError}<button type="button" className="note-retry" onClick={retryLoadNote}>重试</button></span> : (studentNote?.content || '暂无学员备注')}
+                  </div>
                 </section>
               ) : null}
-              <label className="hist-search" aria-label="搜索历史作业">
+              <div className={`hist-search${invalidHistoryRange ? ' invalid' : ''}`} aria-label="历史作业筛选">
+                <HistoryDate label="开始日期" value={historyStart} onChange={setHistoryStart} />
+                <span className="history-date-sep">至</span>
+                <HistoryDate label="结束日期" value={historyEnd} onChange={setHistoryEnd} />
                 <SearchIcon />
-                <input type="text" value={historyKeyword} onChange={(event) => setHistoryKeyword(event.target.value)} placeholder="搜索推送标题 / 练习要求 / 提交要求" />
-                {historyKeyword ? <button type="button" onClick={() => setHistoryKeyword('')}>清除</button> : null}
-              </label>
+                <input type="text" value={historyKeyword} onChange={(event) => setHistoryKeyword(event.target.value)} placeholder="搜索练习内容 / 推送标题" aria-label="历史作业关键词" />
+              </div>
               <div className="rec-list scroll" ref={historyListRef} onScroll={(event) => selectedUserId && saveScroll(`${HISTORY_LIST_SCROLL_PREFIX}${selectedUserId}`, event.currentTarget.scrollTop)}>
                 {filteredOperations.map((operation) => (
                   <div className={`hw-item${operation.is_deleted ? ' deleted' : ''}`} key={operation.operation_id}>
-                    <div className="hw-tm"><div className="tm">{timeLabel(operation.created_at)}</div><div className="lb">{dayLabel(operation.created_at)}</div></div>
                     <div className="hw-main">
+                      <div className="history-record-heading">{dayLabel(operation.created_at)}　　{operation.admin_username || '老师'}　{timeLabel(operation.created_at)}</div>
                       <div className="hw-items snapshot">
                         {(operation.videos || []).map((item) => <span className="it" key={item.assignment_id}>{item.title}</span>)}
                       </div>
-                      <div className="hw-from">由 <b>{operation.admin_username || '老师'}</b> 布置</div>
                       {(operation.practice_requirement || operation.submit_requirement) ? <div className="hw-msg-pair">
                         {operation.practice_requirement ? <div className="hw-msg-line"><span className="hw-msg-label">练习要求：</span><span className="hw-msg-text">{operation.practice_requirement}</span></div> : null}
                         {operation.submit_requirement ? <div className="hw-msg-line"><span className="hw-msg-label">提交要求：</span><span className="hw-msg-text">{operation.submit_requirement}</span></div> : null}
@@ -597,7 +968,7 @@ export default function AdminUsersPage() {
                     <span className="hw-action">{!operation.is_deleted ? <button type="button" className={`hw-del${latestActiveOperationId === operation.operation_id ? ' latest' : ''}`} disabled={latestActiveOperationId === operation.operation_id} title={latestActiveOperationId === operation.operation_id ? '最新作业不能删除，请先布置一条新的作业' : '删除这条记录'} onClick={() => latestActiveOperationId !== operation.operation_id && setModal({ type: 'deleteOperation', operation })}>删除</button> : null}</span>
                   </div>
                 ))}
-                {filteredOperations.length === 0 ? <p className="rec-empty">{selectedUser ? (operations.length ? '没有匹配的历史作业。' : '还没有历史作业。') : '在左侧选择一位学生，查看 TA 的历史作业'}</p> : null}
+                {filteredOperations.length === 0 ? <p className="rec-empty">{invalidHistoryRange ? '开始日期不能晚于结束日期，请重新选择。' : selectedUser ? (operations.length ? '没有匹配的历史作业。' : '还没有历史作业。') : '在左侧选择一位学生，查看 TA 的历史作业'}</p> : null}
               </div>
             </div>
           </section>
@@ -664,10 +1035,19 @@ export default function AdminUsersPage() {
           <div className="noclass-mask show" role="alert"><div className="disabled-note"><h3>暂无带班班级</h3><p>请联系教导主任获取工作内容</p></div></div>
         ) : null}
 
-        {modal ? (
-          <div className="manage-modal-mask" role="dialog" aria-modal="true" onMouseDown={(event) => { if (event.target === event.currentTarget) setModal(null); }}>
-            <div className="manage-modal">
-              {modal.type === 'deleteOperation' ? (
+        {modal || noteModal ? (
+          <div
+            className="manage-modal-mask"
+            role="dialog"
+            aria-modal="true"
+            onMouseDown={(event) => {
+              if (event.target !== event.currentTarget) return;
+              if (noteModal) requestCloseNoteModal();
+              else setModal(null);
+            }}
+          >
+            <div className={`manage-modal${noteModal ? ' note-modal' : ''}`}>
+              {modal?.type === 'deleteOperation' ? (
                 <>
                   <h3>删除历史作业</h3>
                   <p>删除后仅保留记录和删除原因，不会物理清除数据。</p>
@@ -675,21 +1055,34 @@ export default function AdminUsersPage() {
                   <div className="manage-modal-ops"><button type="button" className="mbtn" onClick={() => setModal(null)}>取消</button><button type="button" className="mbtn danger" onClick={() => handleDeleteOperation(modal.operation.operation_id, modal.reason)}>确认删除</button></div>
                 </>
               ) : null}
-              {modal.type === 'editNote' ? (
-                <>
-                  <h3>修改学员备注</h3>
-                  <p>仅教师及教导主任可见，不会进入学生端作业或小程序。</p>
-                  <textarea className="note-modal-input" autoFocus maxLength={800} value={noteDraft} onChange={(event) => setNoteDraft(event.target.value)} />
-                  <div className="note-modal-count">{Array.from(noteDraft).length} / 800</div>
-                  <div className="manage-modal-ops"><button type="button" className="mbtn" onClick={() => setModal(null)}>取消</button><button type="button" className="mbtn mark" disabled={noteBusy || noteDraft === studentNote.content} onClick={async () => { const saved = await saveStudentNote(); if (saved) setModal(null); }}>保存备注</button></div>
-                </>
-              ) : null}
-              {modal.type === 'clearMarks' ? (
+              {modal?.type === 'clearMarks' ? (
                 <>
                   <h3>清除全部标记</h3>
                   <p>将清除全部 active 学员的标记，不受当前班级和搜索筛选影响。</p>
                   <div className="manage-modal-ops"><button type="button" className="mbtn" onClick={() => setModal(null)}>取消</button><button type="button" className="mbtn mark" onClick={handleClearMarks}>确认清除</button></div>
                 </>
+              ) : null}
+              {noteModal ? (
+                <NoteModal
+                  user={selectedUser}
+                  note={studentNote}
+                  draft={noteDraft}
+                  busy={noteBusy}
+                  view={noteModal.view}
+                  error={noteModal.error}
+                  reloadError={noteModal.reloadError}
+                  fromNavigation={noteModal.fromNavigation}
+                  navTargetLabel={noteModal.navTargetLabel}
+                  onDraftChange={setNoteDraft}
+                  onCloseRequest={requestCloseNoteModal}
+                  onDiscardConfirm={discardNoteDraft}
+                  onContinueEdit={continueEditNote}
+                  onSave={async () => { const saved = await saveStudentNote(); if (saved) closeNoteModal(); }}
+                  onReload={reloadNoteFromConflict}
+                  onRequestReload={() => setNoteModal((current) => current ? { ...current, view: 'reload-confirm', reloadError: '' } : current)}
+                  onBackFromReloadConfirm={() => setNoteModal((current) => current ? { ...current, view: 'conflict', reloadError: '' } : current)}
+                  onDiscardFromConflict={discardNoteDraft}
+                />
               ) : null}
             </div>
           </div>
@@ -697,6 +1090,17 @@ export default function AdminUsersPage() {
       </main>
     </>
   );
+}
+
+function HistoryDate({ label, value, onChange }) {
+  const input = useRef(null);
+  function openCalendar() {
+    try { input.current?.showPicker?.(); } catch { input.current?.focus(); }
+  }
+  return <label className="history-date" onClick={openCalendar}>
+    <span>{value ? value.replaceAll('-', ' / ') : '年 / 月 / 日'}</span>
+    <input ref={input} type="date" value={value} onChange={(event) => onChange(event.target.value)} aria-label={label} />
+  </label>;
 }
 
 function SearchIcon() {

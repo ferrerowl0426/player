@@ -1,7 +1,7 @@
 # PRD — 能学慧吉他教室 · 小程序端学生功能（当前实现口径）
 
 > 版本：v1.0（按 2026-11-18 当前产品与实现状态同步，取代旧首版开发计划）
-> 日期：2026-11-18
+> 日期：2026-11-18；2026-12-01 补充学员备注隔离与历史老师昵称快照规则。
 > 范围：微信小程序**学生端**；网页端仍为老师 / 教导主任办公端。
 > 本文权威口径来源：当前代码（`miniprogram/`、`backend/src/miniprogram.*.js`、`assignment-targets.js`、`assignment-navigation.js`、`password-service.js`）+ [根目录 README §12/§18/§19](../README.md) + [backend/README §6](../backend/README.md) + [README-miniprogram](../README-miniprogram.md)。历史 PRD / 阶段计划若与当前实现冲突，以当前实现和用户确认结论为准，不恢复旧方案。
 
@@ -168,7 +168,7 @@
 
 **当前口径**：**全部为布置时标题快照，只读**。后端 `serializeAssignment(..., 'history')` 只读 `assigned_object_title` / `assigned_video_title`，不套失效文案、不输出任何导航 `target`；前端 `normalizeAssignment(..., { snapshot: true })` 与今日状态分开。
 
-**规则**：按 `operation_id` 聚合、时间倒序；每条展示布置时间 / 星期 / 老师 / 内容标题快照 / 练习要求 / 提交要求；已删除作业保留「已删除 · 原因」说明。标题**无任何点击跳转、无 Toast、无弹窗**；支持按老师 / 标题 / 练习要求 / 提交要求搜索；无历史显示空态。
+**规则**：按 `operation_id` 聚合、时间倒序；每条展示布置时间 / 星期 / 老师 / 内容标题快照 / 练习要求 / 提交要求；已删除作业保留「已删除 · 原因」说明。标题**无任何点击跳转、无 Toast、无弹窗**；支持按老师 / 标题 / 练习要求 / 提交要求搜索；无历史显示空态。老师名读布置时保存的昵称快照 `assigned_by_nickname_snapshot`，老师改名不回溯，存量历史昵称只在迁移时一次性回填；它与 Web 学员备注署名取管理员 `username` 来源不同、互不替代，备注不进入学生端历史响应。
 
 **验收**：历史为只读标题快照；改名 / 私密 / 删除都不改成失效文案；无任何跳转或 Toast；搜索与空态正常。
 
@@ -243,7 +243,7 @@
 - **真机不能用 localhost**（指向手机），改用电脑局域网 IP，如 `http://<电脑局域网IP>:3000/api/miniprogram`，需网络互通与防火墙允许；切换环境后清会话 / 业务缓存再登录。本地 MinIO 地址也须手机可达。
 - 微信合法域名：request 含正式 API；downloadFile / 媒体按实际请求包含 **CDN、COS 及文件下载返回域名**。开发者工具「不校验合法域名」仅开发有效，体验版 / 正式版须 HTTPS 有效证书与可达地址。
 - **独立微信上传发布，非 Docker**：Docker 只更新后端 / Web，不会自动发布小程序。发布前两处 API 配置恢复线上 HTTPS，检查无本地 IP / 调试账号 / 密钥 / 错误 AppID；开发者工具编译、体验版真机验收通过后，用已授权 AppID 上传版本并在公众平台提交审核 / 发布，记录版本号、Git 提交与后端版本。前端是否已上传发布待用户确认。
-- 服务器部署：Compose 依次加载 `docker-compose.yml` → `docker-compose.local.yml` → `docker-compose.production.yml`，**production 最后覆盖 local 的 development**。首次升级须备份 → 隔离副本演练 → 显式执行八表 visibility（`migrate-content-visibility.js --apply`）与 `auth_version`（`migrate-auth-version.js --apply`）两项迁移 → 再重建服务；缺字段会触发 schema 门禁 502。完整命令、备份与回滚见根 README §3.2 与 backend README，**本文不重复任何危险命令**（禁止 `docker compose down -v`、reset / seed、清空桶、导入本地 dump 替代生产迁移）。
+- 服务器部署：Compose 依次加载 `docker-compose.yml` → `docker-compose.local.yml` → `docker-compose.production.yml`，**production 最后覆盖 local 的 development**。首次升级须备份 → 隔离副本演练 → 显式执行八表 visibility（`migrate-content-visibility.js --apply`）与 `auth_version`（`migrate-auth-version.js --apply`）两项迁移 → 再重建服务；缺字段会触发 schema 门禁 502。若升级包含学员备注功能，还须按同样流程显式执行 `migrate-user-admin-notes.js --apply` 与 `migrate-assignment-teacher-snapshot.js --apply`：先构建新版镜像，再以一次性任务运行，最后重建服务（旧容器无这两个新脚本）；历史昵称只能在迁移时回填一次；当前尚未在正式库执行。完整命令、备份与回滚见根 README §3.2 与 backend README，**本文不重复任何危险命令**（禁止 `docker compose down -v`、reset / seed、清空桶、导入本地 dump 替代生产迁移）。
 
 ---
 
@@ -282,7 +282,7 @@
 
 **管理端联动**：老师布置 1~5 个内容 → 首页按最新批次展示；重复推送同一内容不受历史影响；目标改名 / 换封面 / 移动 P → 首页反映当前；目标删除或改私密 → 原位灰框且点击静默；恢复公开 → 下次查询恢复；历史快照不变；教导主任新建学员初始 `Nxh123456` 可暂不分班。
 
-**边界说明**：后端健康检查与集成测试（历史 34 项改密 HTTP 检查、51 项小程序相关测试）均为历史结果，非本次文档更新重新执行；浏览器 / 开发者工具 / 真机交互由用户验收。
+**边界说明**：后端健康检查与集成测试（历史 34 项改密 HTTP 检查、51 项小程序相关测试）均为历史结果，非本次文档更新重新执行；浏览器 / 开发者工具 / 真机交互由用户验收。学员备注为 Web 管理端独占，不进入学生 DTO、今日 / 历史作业或小程序；学生真实 HTTP login / me / today / history 共 8 个端点回归通过（26 项），确认无备注正文、编辑用户名、编辑时间或 revision 泄露，小程序不需发新版本。本次仅文档同步，不操作服务器 / 数据库、不上传小程序。
 
 ---
 

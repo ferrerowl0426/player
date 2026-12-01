@@ -986,3 +986,11 @@ psql -U postgres -d video_player -c "SELECT video_id, quality, status, video_url
 - 无归属独立旧视频的布置策略尚未收紧（沿用「无宿主按公开」），正式发布前需审计。
 - **登录保持时间（当前实现，线上未独立核验）**：Web JWT 有效期 7 天、Cookie `maxAge` 同步；
   小程序 token 15 天。已新增 `auth_version` 回查：改密/管理重置后，携带旧版本或缺少版本的 Cookie/Bearer 在鉴权时被拒绝，须重新登录；账号停用及角色变更仍有数据库回查。服务器本次已完成两个账号表版本字段迁移并更新服务；改密具体交互及多设备登录行为仍须人工验收。
+
+## 附：学员备注交接（2026-12-01）
+
+- 学员备注为 Web 管理端（`/admin/users`）独占：独立表 `user_admin_notes`，一学员一行、正文最多 800 字，仅教师 / 教导主任按学员当前班级权限读写；管理专用 `GET/PUT /api/admin/users/:userId/note`，严格 revision 比对（冲突 409），署名取编辑老师的 `admins.username` 快照。备注不进入作业、历史快照、学生 DTO、学生页面或小程序。
+- 历史作业老师名读布置时保存的昵称快照 `assigned_by_nickname_snapshot`，改名不回溯、存量只在迁移时一次性回填；与备注署名的 `username` 来源不同、互不替代。
+- 时间口径：数据库 `updated_at` 为 `TIMESTAMPTZ`；旧无时区列迁移默认按执行会话历史时区解释，不硬编码 Asia/Shanghai，展示按 Asia/Shanghai。
+- 迁移（代码已实现，未在正式库执行）：正式发布前先 pg_dump 备份并在隔离副本演练；先构建新版镜像，再以一次性任务运行 `migrate-user-admin-notes.js --apply` 与 `migrate-assignment-teacher-snapshot.js --apply`，最后重建服务——旧容器无这两个新脚本。仍用 `/root/player`、`video_player` 与 base/local/production 三文件顺序（production 最后覆盖 local）；禁止 `down -v` / reset / seed；已有 visibility / auth_version 迁移不重复执行。
+- 状态：本地后端 384 单元 + 7 项 PostgreSQL 集成 + 34 项密码 HTTP + 26 项学生真实 HTTP（login / me / today / history 共 8 端点）回归通过，前端 65 项与 Next 生产构建通过；本地已备份、隔离副本演练迁移并按新版镜像重建。**尚未浏览器人工验收、未提交推送、未部署生产**；小程序不需发新版本。详见配套方案文档《学员备注-实施方案与设计规范.md》与 `backend/README.md` §8。

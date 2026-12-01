@@ -243,9 +243,8 @@ userAuthRouter.get('/assignments/history', requireUser, async (req, res, next) =
          WHERE user_id = $1 AND is_deleted = FALSE
          GROUP BY operation_id
        ), op_teachers AS (
-         SELECT ua.operation_id, COALESCE(MAX(a.nickname), MAX(a.username), MAX(a.account), '老师') AS teacher_name
+         SELECT ua.operation_id, COALESCE(NULLIF(MAX(ua.assigned_by_nickname_snapshot), ''), '老师') AS teacher_name
          FROM user_assignments ua
-         LEFT JOIN admins a ON a.id = ua.assigned_by_admin_id
          WHERE ua.user_id = $1 AND ua.is_deleted = FALSE
          GROUP BY ua.operation_id
        )

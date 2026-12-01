@@ -766,6 +766,16 @@ export async function clearManagedUserMarks() {
   return parseJsonResponse(response, '清除学员标记失败');
 }
 
+// 学员备注独立读取，与作业列表解耦；signal 用于切学员时取消迟到请求。
+export async function fetchManagedUserNote({ userId, signal } = {}) {
+  const response = await fetch(`${getApiBaseUrl()}/admin/users/${encodeURIComponent(userId)}/note`, {
+    credentials: 'include',
+    cache: 'no-store',
+    ...(signal ? { signal } : {})
+  });
+  return parseJsonResponse(response, '获取学员备注失败');
+}
+
 export async function updateManagedUserNote({ userId, content, revision }) {
   const response = await fetch(`${getApiBaseUrl()}/admin/users/${encodeURIComponent(userId)}/note`, {
     method: 'PUT',

@@ -1,6 +1,7 @@
 import pg from 'pg';
 import { assertVisibilitySchema } from './visibility-schema.js';
 import { assertAuthVersionSchema } from './auth-version-schema.js';
+import { assertUserAdminNotesSchema } from './user-admin-notes-schema.js';
 import { validatePrivacyConfiguration } from './content-privacy-config.js';
 import { config } from './config.js';
 
@@ -34,6 +35,7 @@ async function seedInitialAdmin() {
 export async function ensureAppSchema() {
   validatePrivacyConfiguration();
   await assertVisibilitySchema(pool, { allowEmpty: true });
+  await assertUserAdminNotesSchema(pool, { allowEmpty: true });
   await pool.query(`
     CREATE TABLE IF NOT EXISTS videos (
       id SERIAL PRIMARY KEY,
@@ -140,7 +142,7 @@ export async function ensureAppSchema() {
       content TEXT NOT NULL DEFAULT '' CONSTRAINT user_admin_notes_content_length_check CHECK (char_length(content) <= 800),
       updated_by_admin_id INTEGER REFERENCES admins(id) ON DELETE SET NULL,
       updated_by_username TEXT NOT NULL DEFAULT '',
-      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
       revision INTEGER NOT NULL DEFAULT 0
     )
   `);
@@ -167,6 +169,7 @@ export async function ensureAppSchema() {
       practice_requirement TEXT NOT NULL DEFAULT '',
       submit_requirement TEXT NOT NULL DEFAULT '',
       assigned_by_admin_id INTEGER REFERENCES admins(id) ON DELETE SET NULL,
+      assigned_by_nickname_snapshot TEXT NOT NULL DEFAULT '',
       is_deleted BOOLEAN NOT NULL DEFAULT FALSE,
       delete_reason TEXT NOT NULL DEFAULT '',
       deleted_at TIMESTAMP,
@@ -185,6 +188,16 @@ export async function ensureAppSchema() {
   await addColumnIfMissing('user_assignments', "assigned_object_title TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing('user_assignments', "practice_requirement TEXT NOT NULL DEFAULT ''");
   await addColumnIfMissing('user_assignments', "submit_requirement TEXT NOT NULL DEFAULT ''");
+  await addColumnIfMissing('user_assignments', "assigned_by_nickname_snapshot TEXT NOT NULL DEFAULT ''");
+  // 旧记录只在快照为空时回填当前昵称；昵称缺失时用“老师”，绝不回退到数字账号(username/account)。
+  // 历史昵称无法还原，这里只能取当前值，后续改名不再影响已回填的快照。
+  await pool.query(`
+    UPDATE user_assignments ua
+       SET assigned_by_nickname_snapshot = COALESCE(NULLIF(a.nickname, ''), '老师')
+      FROM admins a
+     WHERE a.id = ua.assigned_by_admin_id
+       AND ua.assigned_by_nickname_snapshot = ''
+  `);
   await pool.query("UPDATE user_assignments SET practice_requirement = message WHERE practice_requirement = '' AND submit_requirement = '' AND object_type = 'message' AND message <> ''");
   await pool.query("UPDATE user_assignments SET assigned_video_title = v.title FROM videos v WHERE user_assignments.video_id = v.id AND user_assignments.assigned_video_title = ''");
   await pool.query("UPDATE user_assignments SET object_type = 'video', object_id = video_id WHERE object_id IS NULL AND video_id IS NOT NULL");

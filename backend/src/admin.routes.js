@@ -23,6 +23,7 @@ import {
   changePasswordRateLimiter,
   changePasswordRateLimitKey
 } from './password-service.js';
+import { readUserAdminNote, writeUserAdminNote } from './user-admin-notes.js';
 
 const USERNAME_PATTERN = /^\d+$/;
 const ADMIN_USERNAME_PATTERN = /^[A-Za-z0-9_]+$/;
@@ -201,8 +202,8 @@ function requireRootAdmin(req, res) {
   return true;
 }
 
-async function findAdminClassIds(adminId) {
-  const result = await pool.query(
+async function findAdminClassIds(adminId, db = pool) {
+  const result = await db.query(
     `SELECT class_id FROM teacher_classes WHERE teacher_id = $1
      UNION
      SELECT id FROM teaching_classes WHERE teacher_id = $1`,
@@ -211,18 +212,19 @@ async function findAdminClassIds(adminId) {
   return result.rows.map((row) => row.class_id || row.id);
 }
 
-async function ensureAdminCanManageUser(req, userId) {
+// db 默认 pool；备注服务会传入同一个事务 client，确保校验与写入看到同一快照。
+async function ensureAdminCanManageUser(req, userId, db = pool) {
   if (isSuperAdmin(req)) {
     return true;
   }
 
-  const classIds = await findAdminClassIds(req.admin.adminId);
+  const classIds = await findAdminClassIds(req.admin.adminId, db);
 
   if (classIds.length === 0) {
     return false;
   }
 
-  const result = await pool.query(
+  const result = await db.query(
     `SELECT id FROM users WHERE id = $1 AND class_id = ANY($2::int[])`,
     [userId, classIds]
   );
@@ -238,22 +240,6 @@ async function findUserById(userId) {
   );
 
   return result.rows[0] || null;
-}
-
-async function findUserAdminNote(userId) {
-  const result = await pool.query(
-    `SELECT user_id, content, updated_by_username, updated_at, revision
-     FROM user_admin_notes
-     WHERE user_id = $1`,
-    [userId]
-  );
-  return result.rows[0] || {
-    user_id: userId,
-    content: '',
-    updated_by_username: '',
-    updated_at: null,
-    revision: 0
-  };
 }
 
 async function ensureVideosExist(videoIds) {
@@ -1318,22 +1304,36 @@ adminRouter.get('/users/:userId/assignments/latest', requireAdmin, async (req, r
   } catch (error) { next(error); }
 });
 
+function sendNoteResult(res, result) {
+  if (result.status !== 200) {
+    return res.status(result.status).json({ message: result.message });
+  }
+  res.set('Cache-Control', 'no-store');
+  return res.json({ data: result.data });
+}
+
+function sendNoteError(res, error, next) {
+  if (error.code === 'USER_ADMIN_NOTE_VALIDATION') {
+    return sendValidationError(res, error.message);
+  }
+  if (error.code === 'USER_ADMIN_NOTE_AUTH') {
+    return res.status(error.status).json({ message: error.message });
+  }
+  return next(error);
+}
+
 // GET /api/admin/users/:userId/note
 adminRouter.get('/users/:userId/note', requireAdmin, async (req, res, next) => {
   try {
     const userId = normalizeId(req.params.userId);
     if (!userId) return sendValidationError(res, '学员 id 无效');
-    if (!(await ensureAdminCanManageUser(req, userId))) {
-      return res.status(403).json({ message: '无权查看该学员备注' });
-    }
-    if (!(await findUserById(userId))) {
-      return res.status(404).json({ message: '学员不存在' });
-    }
-    const note = await findUserAdminNote(userId);
-    res.set('Cache-Control', 'no-store');
-    return res.json({ data: note });
+    const result = await readUserAdminNote({
+      userId,
+      canManageUser: (client) => ensureAdminCanManageUser(req, userId, client)
+    });
+    return sendNoteResult(res, result);
   } catch (error) {
-    return next(error);
+    return sendNoteError(res, error, next);
   }
 });
 
@@ -1342,41 +1342,17 @@ adminRouter.put('/users/:userId/note', requireAdmin, async (req, res, next) => {
   try {
     const userId = normalizeId(req.params.userId);
     if (!userId) return sendValidationError(res, '学员 id 无效');
-    if (typeof req.body?.content !== 'string') return sendValidationError(res, '备注内容必须为文本');
-    const content = req.body.content.replace(/\r\n?/g, '\n');
-    if (Array.from(content).length > 800) return sendValidationError(res, '备注最多800字');
-    if (!(await ensureAdminCanManageUser(req, userId))) {
-      return res.status(403).json({ message: '无权修改该学员备注' });
-    }
-    if (!(await findUserById(userId))) {
-      return res.status(404).json({ message: '学员不存在' });
-    }
-    const expectedRevision = req.body.revision === undefined || req.body.revision === null
-      ? null
-      : Number(req.body.revision);
-    if (expectedRevision !== null && (!Number.isInteger(expectedRevision) || expectedRevision < 0)) {
-      return sendValidationError(res, '备注版本无效');
-    }
-    const result = await pool.query(
-      `INSERT INTO user_admin_notes (user_id, content, updated_by_admin_id, updated_by_username, updated_at, revision)
-       VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP, 1)
-       ON CONFLICT (user_id) DO UPDATE SET
-         content = EXCLUDED.content,
-         updated_by_admin_id = EXCLUDED.updated_by_admin_id,
-         updated_by_username = EXCLUDED.updated_by_username,
-         updated_at = CURRENT_TIMESTAMP,
-         revision = user_admin_notes.revision + 1
-       WHERE $5::int IS NULL OR user_admin_notes.revision = $5
-       RETURNING user_id, content, updated_by_username, updated_at, revision`,
-      [userId, content, req.admin.adminId, req.admin.nickname || req.admin.username, expectedRevision]
-    );
-    if (result.rowCount === 0) {
-      return res.status(409).json({ message: '备注已被其他老师修改，请重新载入后再编辑' });
-    }
-    res.set('Cache-Control', 'no-store');
-    return res.json({ data: result.rows[0] });
+    const result = await writeUserAdminNote({
+      userId,
+      content: req.body?.content,
+      revision: req.body?.revision,
+      adminId: req.admin.adminId,
+      adminUsername: req.admin.username,
+      canManageUser: (client) => ensureAdminCanManageUser(req, userId, client)
+    });
+    return sendNoteResult(res, result);
   } catch (error) {
-    return next(error);
+    return sendNoteError(res, error, next);
   }
 });
 
@@ -1402,17 +1378,15 @@ adminRouter.get('/users/:userId/assignments', requireAdmin, async (req, res, nex
       return;
     }
 
-    const note = await findUserAdminNote(userId);
     const operationsResult = await pool.query(
       `WITH user_operations AS (
          SELECT
            ua.operation_id,
            MIN(ua.created_at) AS created_at,
-           MIN(COALESCE(NULLIF(a.nickname, ''), NULLIF(a.username, ''), '老师')) AS admin_username,
+           MIN(COALESCE(NULLIF(ua.assigned_by_nickname_snapshot, ''), '老师')) AS admin_username,
            BOOL_AND(ua.is_deleted) AS is_deleted,
            MAX(ua.delete_reason) FILTER (WHERE ua.delete_reason <> '') AS delete_reason
          FROM user_assignments ua
-         LEFT JOIN admins a ON a.id = ua.assigned_by_admin_id
          WHERE ua.user_id = $1
          GROUP BY ua.operation_id
        ),
@@ -1487,7 +1461,6 @@ adminRouter.get('/users/:userId/assignments', requireAdmin, async (req, res, nex
     res.json({
       data: {
         user,
-        note,
         operations: operationsResult.rows,
         activeVideos: activeVideosResult.rows
       }
@@ -1611,11 +1584,11 @@ adminRouter.post('/users/:userId/assignments', requireAdmin, async (req, res, ne
       const operationId = operationResult.rows[0].operation_id;
       const insertedRows = [];
       for (const item of deduped) {
-        const result = await client.query(`INSERT INTO user_assignments (operation_id, user_id, video_id, object_type, object_id, part_id, message, practice_requirement, submit_requirement, assigned_by_admin_id, assigned_video_title, assigned_object_title) VALUES ($1, $2, $3, $4, $5, $6, '', $7, $8, $9, $10, $10) RETURNING id, operation_id, user_id, video_id, object_type, object_id, part_id, message, practice_requirement, submit_requirement, is_deleted, delete_reason, deleted_at, created_at`, [operationId, userId, item.video_id || null, item.objectType, item.objectId, item.partId || null, practiceRequirement || legacyMessage, submitRequirement, req.admin.adminId, item.title]);
+        const result = await client.query(`INSERT INTO user_assignments (operation_id, user_id, video_id, object_type, object_id, part_id, message, practice_requirement, submit_requirement, assigned_by_admin_id, assigned_video_title, assigned_object_title, assigned_by_nickname_snapshot) VALUES ($1, $2, $3, $4, $5, $6, '', $7, $8, $9, $10, $10, (SELECT COALESCE(NULLIF(a.nickname, ''), '老师') FROM admins a WHERE a.id = $9)) RETURNING id, operation_id, user_id, video_id, object_type, object_id, part_id, message, practice_requirement, submit_requirement, is_deleted, delete_reason, deleted_at, created_at`, [operationId, userId, item.video_id || null, item.objectType, item.objectId, item.partId || null, practiceRequirement || legacyMessage, submitRequirement, req.admin.adminId, item.title]);
         insertedRows.push(result.rows[0]);
       }
       if (deduped.length === 0 || (legacyMessage && !practiceRequirement && !submitRequirement)) {
-        const result = await client.query(`INSERT INTO user_assignments (operation_id, user_id, video_id, object_type, object_id, message, practice_requirement, submit_requirement, assigned_by_admin_id) VALUES ($1, $2, NULL, 'message', NULL, $3, $4, $5, $6) RETURNING id, operation_id, user_id, video_id, object_type, object_id, message, practice_requirement, submit_requirement, is_deleted, delete_reason, deleted_at, created_at`, [operationId, userId, legacyMessage, practiceRequirement || legacyMessage, submitRequirement, req.admin.adminId]);
+        const result = await client.query(`INSERT INTO user_assignments (operation_id, user_id, video_id, object_type, object_id, message, practice_requirement, submit_requirement, assigned_by_admin_id, assigned_by_nickname_snapshot) VALUES ($1, $2, NULL, 'message', NULL, $3, $4, $5, $6, (SELECT COALESCE(NULLIF(a.nickname, ''), '老师') FROM admins a WHERE a.id = $6)) RETURNING id, operation_id, user_id, video_id, object_type, object_id, message, practice_requirement, submit_requirement, is_deleted, delete_reason, deleted_at, created_at`, [operationId, userId, legacyMessage, practiceRequirement || legacyMessage, submitRequirement, req.admin.adminId]);
         insertedRows.push(result.rows[0]);
       }
 
@@ -1675,8 +1648,8 @@ adminRouter.post('/users/:userId/message', requireAdmin, async (req, res, next) 
     }
 
     const result = await pool.query(
-      `INSERT INTO user_assignments (user_id, video_id, object_type, message, practice_requirement, submit_requirement, assigned_by_admin_id)
-       VALUES ($1, NULL, 'message', '', $2, $3, $4)
+      `INSERT INTO user_assignments (user_id, video_id, object_type, message, practice_requirement, submit_requirement, assigned_by_admin_id, assigned_by_nickname_snapshot)
+       VALUES ($1, NULL, 'message', '', $2, $3, $4, (SELECT COALESCE(NULLIF(a.nickname, ''), '老师') FROM admins a WHERE a.id = $4))
        RETURNING id, user_id, video_id, message, practice_requirement, submit_requirement, is_deleted, delete_reason, deleted_at, created_at`,
       [userId, practiceRequirement, submitRequirement, req.admin.adminId]
     );

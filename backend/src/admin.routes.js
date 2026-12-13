@@ -404,6 +404,7 @@ adminRouter.get('/me', requireAdminSession, (req, res) => {
     data: {
       id: req.admin.adminId,
       username: req.admin.username,
+      nickname: req.admin.nickname,
       role: req.admin.role,
       status: req.admin.status || 'active'
     }

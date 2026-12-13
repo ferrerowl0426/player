@@ -196,7 +196,7 @@
 .studentManage:global(.student-manage) :global(.btn-main:hover){ filter: brightness(1.15); }
 .studentManage:global(.student-manage) :global(.btn-main:disabled){ filter: grayscale(.5); cursor: not-allowed; transform: none; }
 .studentManage:global(.student-manage) :global(.push-foot .tip){ font-size: 10px; color: var(--ink-3); letter-spacing: .5px; }
-.studentManage:global(.student-manage) :global(.noclass-mask){ position: fixed; left: 0; right: 0; bottom: 0; top: 56px; z-index: 60; display: none; place-items: center; background: rgba(242,234,217,.72); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
+.studentManage:global(.student-manage) :global(.noclass-mask){ position: fixed; left: 0; right: 0; bottom: 0; top: 56px; z-index: 45; display: none; place-items: center; background: rgba(242,234,217,.72); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
 .studentManage:global(.student-manage) :global(.noclass-mask.show){ display: grid; }
 .studentManage:global(.student-manage) :global(.disabled-note){ width: min(430px,90%); text-align: center; background: var(--white); border: 1.5px solid var(--coffee); border-radius: 8px; box-shadow: 5px 7px 0 rgba(93,67,38,.22), 0 18px 38px rgba(64,45,20,.18); padding: 38px 40px 34px; }
 .studentManage:global(.student-manage) :global(.disabled-note h3){ font-size: 15px; font-weight: 700; letter-spacing: 2px; color: var(--coffee); margin-bottom: 8px; }

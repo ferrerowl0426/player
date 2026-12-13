@@ -18,6 +18,14 @@ const fakePool = {
   }
 };
 
+// NOTE_COLUMNS 的相关子查询按 updated_by_admin_id 实时取 admins.nickname。
+function noteWithNickname(sql, row) {
+  if (!row || !/updated_by_nickname/.test(sql)) return row;
+  const nickname = state.admins.get(row.updated_by_admin_id)?.nickname;
+  const trimmed = typeof nickname === 'string' ? nickname.trim() : '';
+  return { ...row, updated_by_nickname: trimmed === '' ? null : trimmed };
+}
+
 function makeClient() {
   const calls = [];
   const note = state.noteRow;
@@ -28,9 +36,9 @@ function makeClient() {
       if (/^\s*BEGIN|^\s*COMMIT|^\s*ROLLBACK/.test(sql)) return {};
       if (/SELECT id FROM users WHERE id = \$1 FOR UPDATE/.test(sql)) return { rows: [{ id: params[0] }], rowCount: 1 };
       if (/FROM teacher_classes/.test(sql)) return { rows: [], rowCount: 0 }; // 老师无带班
-      if (/FROM user_admin_notes WHERE user_id = \$1/.test(sql)) return note ? { rows: [note], rowCount: 1 } : { rows: [], rowCount: 0 };
-      if (/INSERT INTO user_admin_notes/.test(sql)) return { rows: [{ user_id: params[0], content: params[1], updated_by_username: params[3], updated_at: new Date(), revision: 1 }], rowCount: 1 };
-      if (/UPDATE user_admin_notes/.test(sql)) return { rows: [{ ...note, content: params[1], updated_by_username: params[3], revision: note.revision + 1 }], rowCount: 1 };
+      if (/FROM user_admin_notes WHERE user_id = \$1/.test(sql)) return note ? { rows: [noteWithNickname(sql, note)], rowCount: 1 } : { rows: [], rowCount: 0 };
+      if (/INSERT INTO user_admin_notes/.test(sql)) return { rows: [noteWithNickname(sql, { user_id: params[0], content: params[1], updated_by_admin_id: params[2], updated_by_username: params[3], updated_at: new Date(), revision: 1 })], rowCount: 1 };
+      if (/UPDATE user_admin_notes/.test(sql)) return { rows: [noteWithNickname(sql, { ...note, content: params[1], updated_by_admin_id: params[2], updated_by_username: params[3], revision: note.revision + 1 })], rowCount: 1 };
       return { rows: [], rowCount: 0 };
     },
     release() {}
@@ -47,7 +55,13 @@ test.before(async () => {
 test.after(() => { mock.reset(); });
 
 beforeEach(() => {
-  state = { noteRow: null, poolQueries: [], clientQueries: [], lastClient: null };
+  state = {
+    noteRow: null,
+    poolQueries: [],
+    clientQueries: [],
+    lastClient: null,
+    admins: new Map([[42, { username: 'teacher_zhang', nickname: '张老师' }]])
+  };
 });
 
 function extractHandler(router, path, method) {
@@ -107,14 +121,53 @@ test('PUT 非超管且无带班 → 403', async () => {
   assert.match(res.body.message, /无权修改/);
 });
 
-test('GET 成功返回独立备注，带 no-store', async () => {
-  state.noteRow = { user_id: 7, content: 'note', updated_by_username: 'teacher_zhang', updated_at: new Date(), revision: 2 };
+test('GET 成功返回独立备注，带 no-store，昵称取 admins 当前值', async () => {
+  state.noteRow = { user_id: 7, content: 'note', updated_by_admin_id: 42, updated_by_username: 'teacher_zhang', updated_at: new Date(), revision: 2 };
   const handler = extractHandler(mod.adminRouter, '/users/:userId/note', 'get');
   const res = makeRes();
   await handler(adminReq(), res, (error) => { throw error; });
   assert.equal(res.statusCode, 200);
   assert.equal(res.body.data.content, 'note');
+  assert.equal(res.body.data.updated_by_username, 'teacher_zhang', '保留账号快照');
+  assert.equal(res.body.data.updated_by_nickname, '张老师', '昵称走当前值，非快照替代账号');
   assert.equal(res.headers['Cache-Control'], 'no-store');
+});
+
+test('PUT 保存立即返回昵称，并保留账号快照', async () => {
+  const handler = extractHandler(mod.adminRouter, '/users/:userId/note', 'put');
+  const res = makeRes();
+  await handler(adminReq({ content: 'new', revision: 0 }), res, (error) => { throw error; });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.data.updated_by_username, 'teacher_zhang', '保留账号快照 updated_by_username');
+  assert.equal(res.body.data.updated_by_nickname, '张老师', 'INSERT RETURNING 立即带当前昵称');
+});
+
+test('PUT 空昵称 / 管理员已删除：昵称回退到账号快照', async () => {
+  const handler = extractHandler(mod.adminRouter, '/users/:userId/note', 'put');
+
+  state.admins.set(42, { username: 'teacher_zhang', nickname: '   ' });
+  const empty = makeRes();
+  await handler(adminReq({ content: 'new', revision: 0 }), empty, (error) => { throw error; });
+  assert.equal(empty.statusCode, 200);
+  assert.equal(empty.body.data.updated_by_nickname, null);
+  assert.equal(empty.body.data.updated_by_username, 'teacher_zhang', '账号快照仍在，供前端回退');
+
+  state.admins.delete(42);
+  const deleted = makeRes();
+  await handler(adminReq({ content: 'new2', revision: 0 }), deleted, (error) => { throw error; });
+  assert.equal(deleted.statusCode, 200);
+  assert.equal(deleted.body.data.updated_by_nickname, null, '管理员已删除时子查询无昵称');
+  assert.equal(deleted.body.data.updated_by_username, 'teacher_zhang', '账号快照仍在');
+});
+
+test('GET /me 响应包含当前管理员昵称', async () => {
+  const handler = extractHandler(mod.adminRouter, '/me', 'get');
+  const res = makeRes();
+  const req = { admin: { adminId: 42, username: 'teacher_zhang', nickname: '张老师', role: 'super_admin', status: 'active' } };
+  await handler(req, res, (error) => { throw error; });
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.data.nickname, '张老师');
+  assert.equal(res.body.data.username, 'teacher_zhang');
 });
 
 test('作业列表不再读取备注表，响应不含 note 字段', async () => {

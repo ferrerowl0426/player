@@ -849,6 +849,7 @@ export default function AdminUsersPage() {
   const noClass = classes.length === 0 && !isSuperAdmin;
   // 备注署名时间显式按 Asia/Shanghai 解析，不依赖浏览器本机时区。
   const noteSignatureTime = studentNote?.updated_at ? beijingDateTime(studentNote.updated_at) : null;
+  const noteSignatureName = studentNote?.updated_by_nickname || studentNote?.updated_by_username;
 
   if (isDisabledTeacher) {
     return (
@@ -931,7 +932,7 @@ export default function AdminUsersPage() {
                     <strong>学员备注</strong>
                     <span className="student-note-meta" title={`${selectedUser.nickname || ''} ${selectedUser.username || ''}`}>
                       {selectedUser.nickname || selectedUser.username}{selectedUser.nickname && selectedUser.username ? `（${selectedUser.username}）` : ''}
-                      {studentNote?.updated_by_username ? ` · ${studentNote.updated_by_username}${noteSignatureTime ? ` ${noteSignatureTime}` : ''} 修改` : ''}
+                      {noteSignatureName ? ` · ${noteSignatureName}${noteSignatureTime ? ` ${noteSignatureTime}` : ''} 修改` : ''}
                     </span>
                     <span className="student-note-count">{countNoteCodePoints(studentNote?.content || '')} / {NOTE_MAX_CODE_POINTS}</span>
                   </div>

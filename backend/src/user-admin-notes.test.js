@@ -10,6 +10,25 @@ import { assertUserAdminNotesSchema } from './user-admin-notes-schema.js';
 import { migrateUserAdminNotes } from '../scripts/migrate-user-admin-notes.js';
 
 let lastClient = null;
+// NOTE_COLUMNS 的相关子查询按 updated_by_admin_id 实时取 admins.nickname。
+// 用可变的 admins 映射模拟：测试可改昵称 / 删除管理员，验证子查询读的是当前值。
+let admins;
+function resetAdmins() {
+  admins = new Map([
+    [42, { username: 'teacher_zhang', nickname: '张老师' }],
+    [99, { username: 'teacher_li', nickname: '李老师' }]
+  ]);
+}
+function resolveNoteNickname(adminId) {
+  const nickname = admins.get(adminId)?.nickname;
+  if (typeof nickname !== 'string') return null;
+  const trimmed = nickname.trim(); // 对应 BTRIM(a.nickname)
+  return trimmed === '' ? null : trimmed; // 对应 NULLIF(..., '')
+}
+function withNickname(sql, row) {
+  if (!row || !/updated_by_nickname/.test(sql)) return row;
+  return { ...row, updated_by_nickname: resolveNoteNickname(row.updated_by_admin_id) };
+}
 const fakePool = {
   connect: async () => {
     assert.ok(!lastClient, '每个请求应各自 connect 一个 client');
@@ -34,7 +53,7 @@ function makeClient({ userExists = true, noteRow = null, username = 'teacher_zha
         return userExists ? { rows: [{ id: params[0] }], rowCount: 1 } : { rows: [], rowCount: 0 };
       }
       if (/FROM user_admin_notes WHERE user_id = \$1/.test(sql)) {
-        return currentNote ? { rows: [currentNote], rowCount: 1 } : { rows: [], rowCount: 0 };
+        return currentNote ? { rows: [withNickname(sql, currentNote)], rowCount: 1 } : { rows: [], rowCount: 0 };
       }
       if (/SELECT username FROM admins WHERE id = \$1/.test(sql)) {
         return username ? { rows: [{ username }], rowCount: 1 } : { rows: [], rowCount: 0 };
@@ -44,14 +63,14 @@ function makeClient({ userExists = true, noteRow = null, username = 'teacher_zha
           user_id: params[0], content: params[1], updated_by_admin_id: params[2],
           updated_by_username: params[3], updated_at: new Date(), revision: 1
         };
-        return { rows: [currentNote], rowCount: 1 };
+        return { rows: [withNickname(sql, currentNote)], rowCount: 1 };
       }
       if (/UPDATE user_admin_notes/.test(sql)) {
         currentNote = {
           ...currentNote, content: params[1], updated_by_admin_id: params[2],
           updated_by_username: params[3], updated_at: new Date(), revision: currentNote.revision + 1
         };
-        return { rows: [currentNote], rowCount: 1 };
+        return { rows: [withNickname(sql, currentNote)], rowCount: 1 };
       }
       return { rows: [], rowCount: 0 };
     },
@@ -71,7 +90,10 @@ test.before(async () => {
 });
 test.after(() => { mock.reset(); });
 
-beforeEach(() => { lastClient = null; });
+beforeEach(() => {
+  lastClient = null;
+  resetAdmins();
+});
 
 function allowAll(client) {
   assert.ok(client._calls, 'canManageUser 必须拿到事务 client');
@@ -82,6 +104,7 @@ function existingNote(overrides = {}) {
   return {
     user_id: 7,
     content: 'old',
+    updated_by_admin_id: 99,
     updated_by_username: 'teacher_li',
     updated_at: new Date('2026-01-01T00:00:00Z'),
     revision: 3,
@@ -156,7 +179,9 @@ test('首次保存：BEGIN → users FOR UPDATE → 同 client 权限校验 → 
 
   assert.equal(result.status, 200);
   assert.equal(result.data.revision, 1);
-  assert.equal(result.data.updated_by_username, 'teacher_zhang', '署名必须是 admins.username，不是昵称');
+  // 保留账号快照供回退显示；昵称走 updated_by_nickname 展示，二者不再互相替代。
+  assert.equal(result.data.updated_by_username, 'teacher_zhang', '保留账号快照 updated_by_username');
+  assert.equal(result.data.updated_by_nickname, '张老师', 'INSERT RETURNING 立即带上当前昵称');
   const lockIdx = idx(lastClient, /FROM users[\s\S]*FOR UPDATE/);
   const permIdx = idx(lastClient, /FROM teacher_classes/);
   const readIdx = idx(lastClient, /FROM user_admin_notes WHERE user_id/);
@@ -182,6 +207,7 @@ test('req.admin.username 缺失时，在同一 client 查询 admins.username 署
     canManageUser: allowAll
   });
   assert.equal(result.data.updated_by_username, 'teacher_zhang');
+  assert.equal(result.data.updated_by_nickname, '张老师', '账号回退查询不影响昵称子查询');
   assert.ok(idx(lastClient, /SELECT username FROM admins WHERE id = \$1/) > 0);
 });
 
@@ -210,8 +236,9 @@ test('版本不匹配 → 409，不写入、不提交', async () => {
   };
 });
 
-test('同内容保存 → 原记录不变，不写 revision/时间/署名', async () => {
-  const original = existingNote({ content: 'same text', updated_by_username: 'teacher_li' });
+test('同内容保存 → 不写库，时间/署名账号/署名身份/昵称/revision 全部不变', async () => {
+  // 原记录署名人是管理员 99（李老师），本次却以 42（张老师）身份提交同内容。
+  const original = existingNote({ content: 'same text', updated_by_admin_id: 99, updated_by_username: 'teacher_li' });
   fakePool.connect = async () => {
     lastClient = makeClient({ noteRow: original });
     return lastClient;
@@ -220,14 +247,20 @@ test('同内容保存 → 原记录不变，不写 revision/时间/署名', asyn
     userId: 7,
     content: 'same text',
     revision: 3,
-    adminId: 99,
+    adminId: 42,
     adminUsername: 'teacher_zhang',
     canManageUser: allowAll
   });
   assert.equal(result.status, 200);
-  assert.deepEqual(result.data, original);
+  // 子查询仍按原 updated_by_admin_id=99 读当前昵称，不因本次提交人改变。
+  assert.deepEqual(result.data, { ...original, updated_by_nickname: '李老师' });
   assert.equal(idx(lastClient, /INSERT INTO user_admin_notes/), -1);
   assert.equal(idx(lastClient, /UPDATE user_admin_notes/), -1);
+  assert.equal(result.data.updated_at, original.updated_at, '同内容不更新时间');
+  assert.equal(result.data.updated_by_admin_id, 99, '同内容不改署名身份');
+  assert.equal(result.data.updated_by_username, 'teacher_li', '账号快照保持不变');
+  assert.equal(result.data.updated_by_nickname, '李老师', '昵称仍为原署名人的当前昵称');
+  assert.equal(result.data.revision, 3, '同内容不递增 revision');
   fakePool.connect = async () => {
     lastClient = makeClient();
     return lastClient;
@@ -280,9 +313,86 @@ test('GET 返回独立备注记录（无记录时 revision 0），不依赖作�
   const result = await service.readUserAdminNote({ userId: 7, canManageUser: allowAll });
   assert.equal(result.status, 200);
   assert.deepEqual(result.data, {
-    user_id: 7, content: '', updated_by_username: '', updated_at: null, revision: 0
+    user_id: 7, content: '', updated_by_username: '', updated_by_nickname: null, updated_at: null, revision: 0
   });
   assert.equal(idx(lastClient, /FROM user_assignments/), -1);
+});
+
+// ---------- updated_by_nickname 当前昵称子查询 ----------
+
+test('已有记录读取 admins 当前昵称，而非写入时的快照', async () => {
+  fakePool.connect = async () => {
+    lastClient = makeClient({ noteRow: existingNote({ updated_by_admin_id: 42, updated_by_username: 'teacher_zhang' }) });
+    return lastClient;
+  };
+  const first = await service.readUserAdminNote({ userId: 7, canManageUser: allowAll });
+  assert.equal(first.status, 200);
+  assert.equal(first.data.updated_by_nickname, '张老师');
+  assert.equal(first.data.updated_by_username, 'teacher_zhang', '账号快照仍保留');
+
+  // 管理员改名后再读一次：昵称必须跟着admins当前值走，不能被记录里的旧值固化。
+  admins.get(42).nickname = '张老师改名';
+  lastClient = null;
+  const second = await service.readUserAdminNote({ userId: 7, canManageUser: allowAll });
+  assert.equal(second.data.updated_by_nickname, '张老师改名', '相关子查询读当前昵称');
+  assert.equal(second.data.updated_by_username, 'teacher_zhang', '账号快照不随昵称变化');
+  fakePool.connect = async () => {
+    lastClient = makeClient();
+    return lastClient;
+  };
+});
+
+test('保存立即返回昵称：INSERT / UPDATE 的 RETURNING 都带当前昵称', async () => {
+  const created = await service.writeUserAdminNote({
+    userId: 7, content: 'first', revision: 0, adminId: 42,
+    adminUsername: 'teacher_zhang', canManageUser: allowAll
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.data.updated_by_nickname, '张老师', 'INSERT RETURNING 立即带当前昵称');
+  assert.equal(created.data.updated_by_username, 'teacher_zhang', '账号快照同步为本次保存人');
+
+  lastClient = null;
+  fakePool.connect = async () => {
+    lastClient = makeClient({ noteRow: existingNote({ content: 'old', updated_by_admin_id: 42, updated_by_username: 'teacher_zhang', revision: 3 }) });
+    return lastClient;
+  };
+  const updated = await service.writeUserAdminNote({
+    userId: 7, content: 'new', revision: 3, adminId: 42,
+    adminUsername: 'teacher_zhang', canManageUser: allowAll
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.data.revision, 4);
+  assert.equal(updated.data.updated_by_nickname, '张老师', 'UPDATE RETURNING 立即带当前昵称');
+  assert.equal(updated.data.updated_by_username, 'teacher_zhang');
+  fakePool.connect = async () => {
+    lastClient = makeClient();
+    return lastClient;
+  };
+});
+
+test('空昵称 / 管理员已删除：updated_by_nickname 为 null，保留账号快照供前端回退', async () => {
+  const noteRow = existingNote({ updated_by_admin_id: 42, updated_by_username: 'teacher_zhang' });
+  fakePool.connect = async () => {
+    lastClient = makeClient({ noteRow });
+    return lastClient;
+  };
+
+  // 昵称全空白：BTRIM 后 NULLIF 归 null，账号快照仍在。
+  admins.set(42, { username: 'teacher_zhang', nickname: '   ' });
+  const empty = await service.readUserAdminNote({ userId: 7, canManageUser: allowAll });
+  assert.equal(empty.data.updated_by_nickname, null);
+  assert.equal(empty.data.updated_by_username, 'teacher_zhang');
+
+  // 署名管理员已被删除：相关子查询取不到行，同样回退到账号快照。
+  lastClient = null;
+  admins.delete(42);
+  const deleted = await service.readUserAdminNote({ userId: 7, canManageUser: allowAll });
+  assert.equal(deleted.data.updated_by_nickname, null, '管理员已删除时无昵称');
+  assert.equal(deleted.data.updated_by_username, 'teacher_zhang', '账号快照仍在，前端可回退显示');
+  fakePool.connect = async () => {
+    lastClient = makeClient();
+    return lastClient;
+  };
 });
 
 // ---------- 只读 schema 门禁 ----------

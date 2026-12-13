@@ -3,7 +3,10 @@
 import { pool } from './db.js';
 
 export const NOTE_MAX_CODE_POINTS = 800;
-const NOTE_COLUMNS = 'user_id, content, updated_by_username, updated_at, revision';
+// 读写响应均读取修改人的当前昵称；保留账号快照，兼容管理员已删除的记录。
+const NOTE_COLUMNS = `user_id, content, updated_by_username, updated_at, revision,
+  (SELECT NULLIF(BTRIM(a.nickname), '') FROM admins a
+   WHERE a.id = user_admin_notes.updated_by_admin_id) AS updated_by_nickname`;
 
 class UserAdminNoteError extends Error {
   constructor(status, message, code) {
@@ -38,6 +41,7 @@ function emptyNote(userId) {
     user_id: userId,
     content: '',
     updated_by_username: '',
+    updated_by_nickname: null,
     updated_at: null,
     revision: 0
   };

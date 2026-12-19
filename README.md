@@ -987,10 +987,33 @@ psql -U postgres -d video_player -c "SELECT video_id, quality, status, video_url
 - **登录保持时间（当前实现，线上未独立核验）**：Web JWT 有效期 7 天、Cookie `maxAge` 同步；
   小程序 token 15 天。已新增 `auth_version` 回查：改密/管理重置后，携带旧版本或缺少版本的 Cookie/Bearer 在鉴权时被拒绝，须重新登录；账号停用及角色变更仍有数据库回查。服务器本次已完成两个账号表版本字段迁移并更新服务；改密具体交互及多设备登录行为仍须人工验收。
 
+## 20. 运维交接入口（新增）
+
+生产服务器的日常巡检、发布、备份、回滚、磁盘告警、PostgreSQL 故障、Docker 日志、HTTPS 和 CDN 排障，请以单独的运维手册为准：
+
+- [README-运维手册.md](README-运维手册.md)
+
+这份手册面向不熟悉 Docker 和 Linux 的接手同事，命令均按当前生产约定编写。生产服务器固定使用：
+
+- 服务器目录：`/root/player`
+- Compose 项目名：`video_player`
+- Compose 文件顺序：`docker-compose.yml` → `docker-compose.local.yml` → `docker-compose.production.yml`
+- 生产覆盖文件必须最后加载，不能只使用 base + local
+- PostgreSQL 数据卷：`video_player_postgres_data`
+- MinIO 数据卷：`video_player_minio_data`
+
+### 20.1 当前生产运维基线
+
+- 后端实际运行环境必须是 `NODE_ENV=production`；local 文件中的 `development` 只能由 production 覆盖文件覆盖。
+- backend、frontend、postgres、minio 均应配置 Docker `json-file` 日志轮转：`max-size=50m`、`max-file=3`。
+- 据此前服务器操作与截图交接，systemd journal 已设置容量与保留期限制：最大约 500MB、至少保留 2GB 空间、单文件 64MB、最长 14 天；四个服务日志轮转亦已应用。本次文档更新未 SSH 复核，接手时仍须按手册实际检查。
+- 生产环境不使用 reset、seed 或 `docker compose down -v`；数据库和 MinIO/COS 存量数据必须保留。
+- `pg_dump` 只备份 PostgreSQL，不包含 COS/MinIO 视频、封面、PDF 和附件；文件存储必须按独立策略备份或确认云端版本保护。
+
 ## 附：学员备注交接（2026-12-01）
 
-- 学员备注为 Web 管理端（`/admin/users`）独占：独立表 `user_admin_notes`，一学员一行、正文最多 800 字，仅教师 / 教导主任按学员当前班级权限读写；管理专用 `GET/PUT /api/admin/users/:userId/note`，严格 revision 比对（冲突 409），署名取编辑老师的 `admins.username` 快照。备注不进入作业、历史快照、学生 DTO、学生页面或小程序。
-- 历史作业老师名读布置时保存的昵称快照 `assigned_by_nickname_snapshot`，改名不回溯、存量只在迁移时一次性回填；与备注署名的 `username` 来源不同、互不替代。
+- 学员备注为 Web 管理端（`/admin/users`）独占：独立表 `user_admin_notes`，一学员一行、正文最多 800 字，仅教师 / 教导主任按学员当前班级权限读写；管理专用 `GET/PUT /api/admin/users/:userId/note`，严格 revision 比对（冲突 409），署名优先按 `updated_by_admin_id` 读取修改人的当前 `admins.nickname`（去除空白后为空则回退），保留 `updated_by_username` 账号快照作为管理员删除或无昵称时的兜底。备注不进入作业、历史快照、学生 DTO、学生页面或小程序。
+- 历史作业老师名读布置时保存的昵称快照 `assigned_by_nickname_snapshot`，改名不回溯、存量只在迁移时一次性回填；与备注署名读取当前昵称的规则不同：历史老师昵称是布置时快照，备注显示当前昵称，互不替代。
 - 时间口径：数据库 `updated_at` 为 `TIMESTAMPTZ`；旧无时区列迁移默认按执行会话历史时区解释，不硬编码 Asia/Shanghai，展示按 Asia/Shanghai。
-- 迁移（代码已实现，未在正式库执行）：正式发布前先 pg_dump 备份并在隔离副本演练；先构建新版镜像，再以一次性任务运行 `migrate-user-admin-notes.js --apply` 与 `migrate-assignment-teacher-snapshot.js --apply`，最后重建服务——旧容器无这两个新脚本。仍用 `/root/player`、`video_player` 与 base/local/production 三文件顺序（production 最后覆盖 local）；禁止 `down -v` / reset / seed；已有 visibility / auth_version 迁移不重复执行。
-- 状态：本地后端 384 单元 + 7 项 PostgreSQL 集成 + 34 项密码 HTTP + 26 项学生真实 HTTP（login / me / today / history 共 8 端点）回归通过，前端 65 项与 Next 生产构建通过；本地已备份、隔离副本演练迁移并按新版镜像重建。**尚未浏览器人工验收、未提交推送、未部署生产**；小程序不需发新版本。详见配套方案文档《学员备注-实施方案与设计规范.md》与 `backend/README.md` §8。
+- 迁移流程（按交接对话，服务器已执行；本次文档更新未重新连接生产复核）：正式发布前先 pg_dump 备份并在隔离副本演练；先构建新版镜像，再以一次性任务运行 `migrate-user-admin-notes.js --apply` 与 `migrate-assignment-teacher-snapshot.js --apply`，最后重建服务——旧容器无这两个新脚本。仍用 `/root/player`、`video_player` 与 base/local/production 三文件顺序（production 最后覆盖 local）；禁止 `down -v` / reset / seed；已有 visibility / auth_version 迁移不重复执行。
+- 状态：本地后端 384 单元 + 7 项 PostgreSQL 集成 + 34 项密码 HTTP + 26 项学生真实 HTTP（login / me / today / history 共 8 端点）回归通过，前端 65 项与 Next 生产构建通过；本地已备份、隔离副本演练迁移并按新版镜像重建。此处测试数量是历史实施记录，不是本次重新执行。后续昵称修复及无班级遮罩修复已随 `0bbf4366ad88dc0370dbaa9b3ff80e5d8e7b05cc` 推送 Gitee/GitHub（交接记录）；`/api/admin/me` 返回 nickname，备注返回当前昵称，遮罩层级为 45、低于导航 50。本次只更新文档，未重新进行浏览器/真机验收或服务器部署；小程序不需因这些 Web 修复发新版本。详见配套方案文档《学员备注-实施方案与设计规范.md》与 `backend/README.md` §8。

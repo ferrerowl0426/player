@@ -19,21 +19,37 @@ function getSignedUrl(fileId, source = 'library') {
   return request({ url: `/files/${fileId}/signed-url?source=${encodeURIComponent(source)}` });
 }
 
-function downloadAndOpenDocument(url, type) {
+// PDF 的原生预览菜单要能“发送给朋友/打印”，下载到本地的文件必须带 .pdf 后缀，
+// 否则微信无法识别转发类型。仅对 PDF 使用 USER_DATA_PATH 下清理过的文件名，
+// 去掉路径分隔符与非法字符；取不到用户目录时退化为原来的临时路径行为。
+function pdfDownloadPath(file = {}) {
+  const root = wx.env && wx.env.USER_DATA_PATH;
+  if (!root) return null;
+  const title = file.title || file.name || file.fileName || file.file_name || '';
+  const base = String(title).replace(/[\\/:*?"<>|\r\n\t]/g, '_').trim().replace(/\.pdf$/i, '').slice(0, 60) || 'document';
+  return `${root.replace(/\/+$/, '')}/${base}.pdf`;
+}
+
+function downloadAndOpenDocument(url, type, file = {}) {
   return new Promise((resolve, reject) => {
+    // 仅 PDF 开启原生菜单；Office 保持 showMenu:false 的原预览行为。
+    const showMenu = type === 'pdf';
+    const filePath = showMenu ? pdfDownloadPath(file) : null;
+    const downloadOptions = { url };
+    if (filePath) downloadOptions.filePath = filePath;
     wx.downloadFile({
-      url,
+      ...downloadOptions,
       success(res) {
-        if (res.statusCode !== 200 || !res.tempFilePath) {
+        if (res.statusCode !== 200 || (!res.tempFilePath && !filePath)) {
           const error = new Error('文件预览失败');
           error.userMessage = '文件预览失败';
           reject(error);
           return;
         }
         wx.openDocument({
-          filePath: res.tempFilePath,
+          filePath: res.tempFilePath || filePath,
           fileType: ['pdf', 'doc', 'docx', 'ppt', 'pptx', 'xls', 'xlsx'].includes(type) ? type : undefined,
-          showMenu: false,
+          showMenu,
           success: resolve,
           fail() {
             const error = new Error('文件打开失败');
@@ -94,7 +110,7 @@ async function openLibraryFile(file) {
     return;
   }
 
-  await downloadAndOpenDocument(url, type);
+  await downloadAndOpenDocument(url, type, file);
 }
 
 module.exports = {

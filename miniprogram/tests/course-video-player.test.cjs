@@ -407,3 +407,105 @@ test('partial safe-area data falls back to CSS env insets instead of stale numer
   assert.equal(layout.left, 18);
   assert.equal(layout.right, 18);
 });
+
+test('native fullscreen pause can be resumed by repeated native play', () => {
+  const p = player();
+  p.load('first');
+  p.metadata();
+  p.fullscreen(true);
+  p.instance.handlePlay(p.nativeEvent());
+  assert.equal(p.instance.data.isPlaying, true);
+  assert.equal(p.instance._nativePaused, false);
+  for (let i = 0; i < 3; i += 1) {
+    p.instance.handlePause(p.nativeEvent());
+    assert.equal(p.instance.snapshot().playing, false);
+    assert.equal(p.instance._nativePaused, true);
+    const pauseCount = p.calls.filter(([name]) => name === 'pause').length;
+    p.instance.handlePlay(p.nativeEvent());
+    assert.equal(p.instance.snapshot().playing, true);
+    assert.equal(p.instance.data.isPlaying, true);
+    assert.equal(p.instance._nativePaused, false);
+    // 恢复路径不能再主动 pause；只有拒绝路径才会调用原生 pause。
+    assert.equal(p.calls.filter(([name]) => name === 'pause').length, pauseCount);
+  }
+  assert.equal(p.events.filter((item) => item.name === 'play').length, 4);
+});
+
+test('native play in fullscreen does not resume an initially paused source', () => {
+  const p = player();
+  p.load('first', 0, false);
+  p.metadata();
+  p.fullscreen(true);
+  assert.equal(p.instance._wantPlay, false);
+  const pauseCount = p.calls.filter(([name]) => name === 'pause').length;
+  p.instance.handlePlay(p.nativeEvent());
+  assert.equal(p.instance.snapshot().playing, false);
+  assert.equal(p.instance._nativePaused, false);
+  assert.ok(p.calls.filter(([name]) => name === 'pause').length > pauseCount);
+  assert.equal(p.events.filter((item) => item.name === 'play').length, 0);
+});
+
+test('late native play cannot resume a programmatic pause in windowed mode', () => {
+  const p = player();
+  p.load('first');
+  p.metadata();
+  p.instance.handlePlay(p.nativeEvent());
+  assert.equal(p.instance.snapshot().playing, true);
+  p.instance.pause();
+  assert.equal(p.instance.snapshot().playing, false);
+  assert.equal(p.instance._nativePaused, false);
+  const pauseCount = p.calls.filter(([name]) => name === 'pause').length;
+  p.instance.handlePlay(p.nativeEvent());
+  assert.equal(p.instance.snapshot().playing, false);
+  assert.equal(p.instance.data.isPlaying, false);
+  assert.equal(p.calls.filter(([name]) => name === 'pause').length, pauseCount + 1);
+  assert.equal(p.events.filter((item) => item.name === 'play').length, 1);
+});
+
+test('native pause and play after page hide cannot resume playback', () => {
+  const p = player();
+  p.load('first');
+  p.metadata();
+  p.fullscreen(true);
+  p.instance.handlePlay(p.nativeEvent());
+  assert.equal(p.instance.snapshot().playing, true);
+  p.definition.pageLifetimes.hide.call(p.instance);
+  assert.equal(p.instance.snapshot().playing, false);
+  assert.equal(p.instance._nativePaused, false);
+  // hide 后原生层迟到的 pause 不得开启恢复后门（_wantPlay 已被清）。
+  p.instance.handlePause(p.nativeEvent());
+  assert.equal(p.instance._nativePaused, false);
+  const pauseCount = p.calls.filter(([name]) => name === 'pause').length;
+  p.instance.handlePlay(p.nativeEvent());
+  assert.equal(p.instance.snapshot().playing, false);
+  assert.equal(p.calls.filter(([name]) => name === 'pause').length, pauseCount + 1);
+  assert.equal(p.events.filter((item) => item.name === 'play').length, 1);
+});
+
+test('old source native pause cannot arm resume on the new source', () => {
+  const p = player();
+  p.load('first');
+  p.metadata();
+  p.fullscreen(true);
+  p.instance.handlePlay(p.nativeEvent());
+  const oldDataset = { sourceId: p.instance._sourceId, sourceToken: p.instance._sourceToken };
+  p.load('second', 0, false);
+  p.metadata();
+  assert.equal(p.instance._nativePaused, false);
+  p.instance.handlePause(p.nativeEvent({}, oldDataset));
+  assert.equal(p.instance._nativePaused, false);
+  p.instance.handlePlay(p.nativeEvent({}, oldDataset));
+  assert.equal(p.instance.snapshot().playing, false);
+});
+
+test('source switch clears a pending native-resume flag', () => {
+  const p = player();
+  p.load('first');
+  p.metadata();
+  p.fullscreen(true);
+  p.instance.handlePlay(p.nativeEvent());
+  p.instance.handlePause(p.nativeEvent());
+  assert.equal(p.instance._nativePaused, true);
+  p.load('second');
+  assert.equal(p.instance._nativePaused, false);
+});

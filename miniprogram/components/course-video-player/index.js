@@ -98,6 +98,7 @@ Component({
   lifetimes: {
     ready() {
       this._detached = false;
+      this._nativePaused = false;
       // video/cover-view dragging must receive non-passive touchmove events
       // on iOS. Keep the runtime override for pages that inherit a different
       // global setting or run on a newer base library.
@@ -108,6 +109,7 @@ Component({
     },
     detached() {
       this._detached = true;
+      this._nativePaused = false;
       this.clearTimers();
       this.videoContext?.pause();
       this.videoContext = null;
@@ -154,6 +156,7 @@ Component({
       if (this.data.fullscreenTransition) {
         this._pendingMedia = media;
         this._wantPlay = false;
+        this._nativePaused = false;
         ['hideTimer', 'seekTimer', 'waitingTimer'].forEach((name) => this.clearTimer(name));
         this.videoContext?.pause();
         this.setData({ switchingSource: true, controlsVisible: true, menu: '' });
@@ -181,6 +184,7 @@ Component({
       this._confirmed = false;
       this._ended = false;
       this._wantPlay = Boolean(media.play && this.data.active);
+      this._nativePaused = false;
       this._position = requestedPosition;
       this._duration = reuseSource || preserveTimeline ? previousDuration : 0;
       this._seekTarget = null;
@@ -235,6 +239,7 @@ Component({
       if (this._pendingMedia) return;
       if (this.data.errorText) { this.emit('retry'); return; }
       this._wantPlay = true;
+      this._nativePaused = false;
       if (this._ended) {
         this._ended = false;
         this.commitSeek(0);
@@ -244,6 +249,7 @@ Component({
 
     pause() {
       this._wantPlay = false;
+      this._nativePaused = false;
       this._sourceMounting = false;
       if (!this.data.active) {
         if (this._pendingMedia) this._pendingMedia = { ...this._pendingMedia, play: false };
@@ -285,7 +291,22 @@ Component({
 
     handlePlay(event) {
       if (!this.isCurrentEvent(event)) return;
-      if (!this.data.active || !this._wantPlay) { this.videoContext?.pause(); return; }
+      // 隐藏/切后台/切源期间迟到的 play 一律拒绝，不当作用户意图。
+      if (!this.data.active) { this.videoContext?.pause(); return; }
+      if (!this._wantPlay) {
+        // 原生全屏层暂停后，用户点原生播放按钮会派发一个 play 事件。这是唯一
+        // 允许把“当前未请求播放”翻回播放的入口：必须由此前一次原生全屏 pause
+        // 打开 _nativePaused 才能恢复。窗口态程序暂停、播放结束、换源等场景
+        // 的迟到 play 一律拒绝，避免把任意 play 都当成用户的播放意图。
+        if (this._nativePaused && this.data.isFullscreen) {
+          this._nativePaused = false;
+          this._wantPlay = true;
+        } else {
+          this.videoContext?.pause();
+          return;
+        }
+      }
+      this._nativePaused = false;
       this._sourceMounting = false;
       this.clearTimer('waitingTimer');
       this.setData({ isPlaying: true, waiting: false, errorText: '' });
@@ -297,7 +318,13 @@ Component({
     handlePause(event) {
       if (!this.isCurrentEvent(event)) return;
       // 换源/seek 期间的原生 pause 不覆盖用户原先的播放意图。
-      if (this._metadataReady && this._seekTarget === null && !this.data.waiting && !this.data.fullscreenTransition && !this._sourceMounting) this._wantPlay = false;
+      if (this._metadataReady && this._seekTarget === null && !this.data.waiting && !this.data.fullscreenTransition && !this._sourceMounting) {
+        // 只有“稳定播放中的活跃全屏层”发生的原生 pause 才允许后续恢复。
+        // 进入这里时 _wantPlay=true 说明此前确为播放意图；程序暂停（hide、
+        // 切后台、切源）会先把 _wantPlay 清掉，因此不会被误标记为可恢复。
+        if (this._wantPlay && this.data.isFullscreen && this.data.active) this._nativePaused = true;
+        this._wantPlay = false;
+      }
       this.clearTimer('hideTimer');
       this.setData({ isPlaying: false, controlsVisible: true });
       this.emit('pause');
@@ -367,6 +394,7 @@ Component({
       if (!this.isCurrentEvent(event) || !this._metadataReady || this._ended || this._drag || this._seekTarget !== null) return;
       this._ended = true;
       this._wantPlay = false;
+      this._nativePaused = false;
       this.clearTimer('hideTimer');
       this.clearTimer('waitingTimer');
       this._position = this._duration;
@@ -398,6 +426,7 @@ Component({
       ['hideTimer', 'seekTimer', 'waitingTimer'].forEach((name) => this.clearTimer(name));
       this._metadataReady = false;
       this._wantPlay = false;
+      this._nativePaused = false;
       this._drag = null;
       this._seekTarget = null;
       this.setData({ metadataReady: false, isPlaying: false, isSeeking: false, waiting: false, controlsVisible: true, menu: '', errorText: '视频加载失败，点击重试' });
